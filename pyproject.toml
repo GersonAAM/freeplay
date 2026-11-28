@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "freeplay"
+version = "1.0.0"
+description = "Reproductor de musica TUI en Linux con Radio Inteligente, Modo Offline, EQ de 5 bandas y Visualizador DSP"
+readme = "README.md"
+license = "MIT"
+authors = [{name = "GersonAAM"}]
+requires-python = ">=3.11"
+dependencies = [
+    "textual>=0.85.0",
+    "yt-dlp>=2024.10.0",
+    "python-mpv>=1.0.7",
+    "numpy>=2.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/GersonAAM/freeplay"
+Repository = "https://github.com/GersonAAM/freeplay"
+
+[project.scripts]
+freeplay = "app:main"
+
+[tool.setuptools]
+py-modules = ["app", "database", "player", "visualizer", "youtube_service"]
+include-package-data = true
+
+[tool.setuptools.data-files]
+"" = ["styles.tcss"]

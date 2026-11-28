@@ -1,0 +1,53 @@
+# Maintainer: GersonAAM <gersonaam05@gmail.com>
+pkgname=freeplay
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Reproductor de musica TUI en Linux con Radio Inteligente, Modo Offline, EQ de 5 bandas y Visualizador DSP"
+arch=('any')
+url="https://github.com/GersonAAM/freeplay"
+license=('MIT')
+depends=('python' 'mpv' 'ffmpeg' 'libpulse')
+makedepends=('git' 'python-pip')
+source=("git+${url}.git#branch=main")
+sha256sums=('SKIP')
+
+package() {
+    cd "$srcdir/freeplay"
+
+    install -dm755 "$pkgdir/usr/lib/freeplay"
+    install -dm755 "$pkgdir/usr/bin"
+    install -dm755 "$pkgdir/usr/share/freeplay"
+    install -dm755 "$pkgdir/usr/share/applications"
+    install -dm755 "$pkgdir/usr/share/licenses/$pkgname"
+
+    python -m venv "$pkgdir/usr/lib/freeplay/venv"
+    "$pkgdir/usr/lib/freeplay/venv/bin/pip" install --no-cache-dir --upgrade pip setuptools wheel
+    "$pkgdir/usr/lib/freeplay/venv/bin/pip" install --no-cache-dir .
+
+    # Corregir shebang del entorno virtual para su ruta final en /usr/lib/freeplay/venv
+    sed -i "1s|^#!.*|#!/usr/lib/freeplay/venv/bin/python|" "$pkgdir/usr/lib/freeplay/venv/bin/freeplay"
+
+    install -Dm644 styles.tcss "$pkgdir/usr/share/freeplay/styles.tcss"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+    cat > "$pkgdir/usr/bin/freeplay" <<'EOF'
+#!/usr/bin/env bash
+exec /usr/lib/freeplay/venv/bin/python -m app "$@"
+EOF
+    chmod 755 "$pkgdir/usr/bin/freeplay"
+
+    cat > "$pkgdir/usr/share/applications/freeplay.desktop" <<'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=FreePlay
+GenericName=Reproductor de Musica en Terminal
+Comment=Reproductor de musica TUI con Radio Inteligente, Modo Offline, EQ y Visualizador DSP
+Exec=/usr/bin/freeplay
+Icon=multimedia-audio-player
+Terminal=true
+Categories=AudioVideo;Audio;Player;ConsoleOnly;
+Keywords=music;musica;youtube;mpv;player;tui;freeplay;
+StartupNotify=false
+EOF
+}

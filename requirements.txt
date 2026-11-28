@@ -1,0 +1,4 @@
+textual>=0.85.0
+yt-dlp>=2024.10.0
+python-mpv>=1.0.7
+numpy>=2.0.0

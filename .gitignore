@@ -1,0 +1,29 @@
+# Entornos virtuales y cache de Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Artefactos de compilacion y empaquetado
+build/
+dist/
+*.egg-info/
+*.whl
+*.tar.gz
+*.deb
+*.pkg.tar.*
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/*.tar.*
+
+# Base de datos personal local (nunca subir datos privados)
+musica.db
+musica.db-shm
+musica.db-wal
+
+# Archivos temporales del sistema / IDE
+.DS_Store
+.idea/
+.vscode/
+/tmp/
