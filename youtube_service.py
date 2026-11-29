@@ -293,6 +293,15 @@ class YouTubeService:
                 self._inflight_locks[youtube_id] = lock
             return lock
 
+    def _prune_expired_cache_unlocked(self) -> None:
+        """Elimina streams caducados y locks inactivos para evitar fugas de memoria."""
+        expired_ids = [vid for vid, item in self._cache.items() if item.is_expired]
+        for vid in expired_ids:
+            self._cache.pop(vid, None)
+            lock = self._inflight_locks.get(vid)
+            if lock is not None and not lock.locked():
+                self._inflight_locks.pop(vid, None)
+
     @staticmethod
     def _entry_to_track(entry: dict) -> Track | None:
         if not entry:
@@ -557,6 +566,7 @@ class YouTubeService:
                 expires_at=_parse_stream_expiry(stream_url),
             )
             with self._cache_lock:
+                self._prune_expired_cache_unlocked()
                 self._cache[vid] = resolved
             return resolved
 

@@ -48,6 +48,18 @@ class LoopMode(StrEnum):
     ONE = "1"
 
 
+class QueueSource(StrEnum):
+    CONTEXT = "context"  # Pista elegida manualmente o desde playlist/biblioteca
+    USER = "user"        # Añadida explícitamente con [q] "Añadir a la cola"
+    RADIO = "radio"      # Recomendación automática (siempre al final)
+
+
+@dataclass(slots=True)
+class QueueItem:
+    track: Track
+    source: QueueSource
+
+
 @dataclass(slots=True)
 class PlayerStatus:
     current_track: Track | None
@@ -68,7 +80,6 @@ class _LibMpvBackend:
     def __init__(self, on_eof: Callable[[], None]) -> None:
         import mpv  # type: ignore[import-untyped]
 
-        self._mpv_mod = mpv
         self._on_eof = on_eof
         self._player = mpv.MPV(
             video=False,
@@ -141,21 +152,8 @@ class _LibMpvBackend:
     def set_volume(self, volume: int) -> None:
         self._player.volume = volume
 
-    def get_volume(self) -> int:
-        val = self._player.volume
-        return int(round(val)) if val is not None else 75
-
     def set_mute(self, muted: bool) -> None:
         self._player.mute = muted
-
-    def get_mute(self) -> bool:
-        return bool(self._player.mute)
-
-    def seek(self, seconds: float) -> None:
-        try:
-            self._player.seek(seconds, reference="relative")
-        except Exception:
-            pass
 
     def seek_absolute(self, seconds: float) -> None:
         try:
@@ -301,18 +299,8 @@ class _IpcMpvBackend:
     def set_volume(self, volume: int) -> None:
         self._command("set_property", "volume", volume)
 
-    def get_volume(self) -> int:
-        val = self._command("get_property", "volume")
-        return int(round(val)) if isinstance(val, (int, float)) else 75
-
     def set_mute(self, muted: bool) -> None:
         self._command("set_property", "mute", muted)
-
-    def get_mute(self) -> bool:
-        return bool(self._command("get_property", "mute"))
-
-    def seek(self, seconds: float) -> None:
-        self._command("seek", seconds, "relative")
 
     def seek_absolute(self, seconds: float) -> None:
         self._command("seek", max(0.0, seconds), "absolute")
@@ -333,7 +321,7 @@ class _IpcMpvBackend:
 
 
 class AudioPlayer:
-    """Controlador de reproducción local/streaming, ecualizador de 5 bandas y cola."""
+    """Controlador de reproducción local/streaming, ecualizador de 5 bandas y cola prioritaria."""
 
     def __init__(self, on_track_finished: Callable[[], None] | None = None) -> None:
         self._lock = threading.RLock()
@@ -346,8 +334,8 @@ class AudioPlayer:
             self._backend = _IpcMpvBackend(self._handle_eof)
             self.backend_name = "mpv-ipc"
 
-        self._linear_queue: list[Track] = []
-        self._active_queue: list[Track] = []
+        self._queue_items: list[QueueItem] = []
+        self._unshuffled_context: list[Track] = []
         self._recent_history: deque[Track] = deque(maxlen=15)
         self._current_index: int = -1
         self._current_track: Track | None = None
@@ -376,7 +364,12 @@ class AudioPlayer:
     @property
     def queue(self) -> list[Track]:
         with self._lock:
-            return list(self._active_queue)
+            return [item.track for item in self._queue_items]
+
+    @property
+    def queue_items(self) -> list[QueueItem]:
+        with self._lock:
+            return list(self._queue_items)
 
     @property
     def recent_history(self) -> list[Track]:
@@ -415,9 +408,31 @@ class AudioPlayer:
 
     def remaining_in_queue(self) -> int:
         with self._lock:
-            if not self._active_queue or self._current_index < 0:
+            if not self._queue_items or self._current_index < 0:
                 return 0
-            return max(0, len(self._active_queue) - 1 - self._current_index)
+            return max(0, len(self._queue_items) - 1 - self._current_index)
+
+    def non_radio_remaining(self) -> int:
+        """Pistas pendientes (usuario o contexto/playlist) después de la pista actual."""
+        with self._lock:
+            if not self._queue_items or self._current_index < 0:
+                return 0
+            return sum(
+                1
+                for item in self._queue_items[self._current_index + 1 :]
+                if item.source != QueueSource.RADIO
+            )
+
+    def radio_remaining(self) -> int:
+        """Recomendaciones automáticas pendientes al final de la cola."""
+        with self._lock:
+            if not self._queue_items or self._current_index < 0:
+                return 0
+            return sum(
+                1
+                for item in self._queue_items[self._current_index + 1 :]
+                if item.source == QueueSource.RADIO
+            )
 
     # --- Ecualizador de 5 bandas en tiempo real ---
 
@@ -449,12 +464,12 @@ class AudioPlayer:
         vals = EQ_PRESETS.get(preset_name, EQ_PRESETS["Plano"])
         return self.set_eq_gains(vals, preset_name=preset_name)
 
-    # --- Operaciones de cola ---
+    # --- Operaciones de cola prioritaria (USER FIFO > CONTEXT > RADIO al final) ---
 
     def start_single_track(self, track: Track) -> Track:
         with self._lock:
-            self._linear_queue = [track]
-            self._active_queue = [track]
+            self._queue_items = [QueueItem(track=track, source=QueueSource.CONTEXT)]
+            self._unshuffled_context = [track]
             self._current_index = 0
             self._current_track = track
             self._record_history_unlocked(track)
@@ -462,9 +477,9 @@ class AudioPlayer:
 
     def select_queue_index(self, index: int) -> Track | None:
         with self._lock:
-            if not (0 <= index < len(self._active_queue)):
+            if not (0 <= index < len(self._queue_items)):
                 return None
-            chosen = self._active_queue[index]
+            chosen = self._queue_items[index].track
             self._current_index = index
             self._current_track = chosen
             self._record_history_unlocked(chosen)
@@ -477,97 +492,165 @@ class AudioPlayer:
                 return None
             idx = max(0, min(start_index, len(tracks) - 1))
             chosen = tracks[idx]
-            self._linear_queue = list(tracks)
+            self._unshuffled_context = list(tracks)
             if self._shuffle and len(tracks) > 1:
                 rest = [t for i, t in enumerate(tracks) if i != idx]
                 random.shuffle(rest)
-                self._active_queue = [chosen, *rest]
+                self._queue_items = [
+                    QueueItem(track=t, source=QueueSource.CONTEXT) for t in [chosen, *rest]
+                ]
                 self._current_index = 0
             else:
-                self._active_queue = list(tracks)
+                self._queue_items = [
+                    QueueItem(track=t, source=QueueSource.CONTEXT) for t in tracks
+                ]
                 self._current_index = idx
             self._current_track = chosen
             self._record_history_unlocked(chosen)
             return chosen
 
-    def enqueue(self, track: Track) -> int:
-        with self._lock:
-            self._linear_queue.append(track)
-            self._active_queue.append(track)
-            return len(self._active_queue)
+    def enqueue_user(self, track: Track) -> tuple[int, bool]:
+        """Inserta una pista añadida manualmente justo tras la actual en orden FIFO.
 
-    def enqueue_many(self, tracks: list[Track]) -> int:
+        Retorna `(posicion_adelante, started_now)`:
+        - Si no había reproducción activa, la inicia de inmediato y retorna `(0, True)`.
+        - Si hay reproducción activa, la inserta después de las pistas `USER` ya añadidas
+          y siempre ANTES de `CONTEXT` pendientes o recomendaciones `RADIO`.
+        """
+        with self._lock:
+            if not self._queue_items or self._current_track is None:
+                if not self._queue_items:
+                    self._queue_items = [QueueItem(track=track, source=QueueSource.CONTEXT)]
+                    self._unshuffled_context = [track]
+                    self._current_index = 0
+                else:
+                    self._queue_items.append(QueueItem(track=track, source=QueueSource.CONTEXT))
+                    self._unshuffled_context.append(track)
+                    self._current_index = len(self._queue_items) - 1
+                self._current_track = track
+                self._record_history_unlocked(track)
+                return (0, True)
+
+            # Si esta canción ya estaba más abajo como recomendación RADIO, retirarla para evitar duplicado
+            self._queue_items = [
+                item
+                for idx, item in enumerate(self._queue_items)
+                if not (
+                    idx > self._current_index
+                    and item.source == QueueSource.RADIO
+                    and item.track.youtube_id == track.youtube_id
+                )
+            ]
+
+            insert_at = self._current_index + 1
+            while (
+                insert_at < len(self._queue_items)
+                and self._queue_items[insert_at].source == QueueSource.USER
+            ):
+                insert_at += 1
+
+            self._queue_items.insert(insert_at, QueueItem(track=track, source=QueueSource.USER))
+            return (insert_at - self._current_index, False)
+
+    def enqueue_radio(self, tracks: Sequence[Track]) -> int:
+        """Añade recomendaciones automáticas siempre al final absoluto de la cola."""
         added = 0
         with self._lock:
-            existing_ids = {t.youtube_id for t in self._active_queue}
+            existing_ids = {item.track.youtube_id for item in self._queue_items}
+            if self._current_track is not None:
+                existing_ids.add(self._current_track.youtube_id)
             for track in tracks:
                 if track.youtube_id in existing_ids:
                     continue
                 existing_ids.add(track.youtube_id)
-                self._linear_queue.append(track)
-                self._active_queue.append(track)
+                self._queue_items.append(QueueItem(track=track, source=QueueSource.RADIO))
                 added += 1
         return added
 
+    def enqueue(self, track: Track) -> int:
+        """Alias compatible que delega a `enqueue_user`."""
+        return self.enqueue_user(track)[0]
+
+    def enqueue_many(self, tracks: list[Track]) -> int:
+        """Alias compatible que delega a `enqueue_radio`."""
+        return self.enqueue_radio(tracks)
+
     def clear_queue(self) -> None:
         with self._lock:
-            self._linear_queue.clear()
-            self._active_queue.clear()
+            self._queue_items.clear()
+            self._unshuffled_context.clear()
             self._current_index = -1
             self._current_track = None
         self._backend.stop()
 
-    def remove_from_queue(self, index: int) -> None:
+    def remove_from_queue(self, index: int) -> tuple[bool, Track | None]:
+        """Elimina una pista de la cola.
+
+        Retorna `(era_actual, siguiente_pista_a_reproducir)`.
+        """
         with self._lock:
-            if 0 <= index < len(self._active_queue):
-                removed = self._active_queue.pop(index)
-                for lin_idx, item in enumerate(self._linear_queue):
-                    if item.youtube_id == removed.youtube_id:
-                        self._linear_queue.pop(lin_idx)
+            if not (0 <= index < len(self._queue_items)):
+                return (False, None)
+            removed = self._queue_items.pop(index)
+            if removed.source == QueueSource.CONTEXT:
+                for ctx_idx, ctx_track in enumerate(self._unshuffled_context):
+                    if ctx_track.youtube_id == removed.track.youtube_id:
+                        self._unshuffled_context.pop(ctx_idx)
                         break
-                if index < self._current_index:
-                    self._current_index -= 1
-                elif index == self._current_index:
-                    self._backend.stop()
-                    self._current_track = None
-                    if self._active_queue:
-                        self._current_index = min(index, len(self._active_queue) - 1)
-                    else:
-                        self._current_index = -1
+
+            if index < self._current_index:
+                self._current_index -= 1
+                return (False, None)
+
+            if index == self._current_index:
+                self._backend.stop()
+                if index < len(self._queue_items):
+                    self._current_index = index
+                    self._current_track = self._queue_items[index].track
+                    self._record_history_unlocked(self._current_track)
+                    return (True, self._current_track)
+                self._current_index = len(self._queue_items) - 1
+                self._current_track = None
+                return (True, None)
+
+            return (False, None)
 
     def peek_next_track(self, manual: bool = False) -> Track | None:
         with self._lock:
-            if not self._active_queue:
+            if not self._queue_items:
                 return None
             if not manual and self._loop_mode == LoopMode.ONE and self._current_track:
                 return self._current_track
 
             next_idx = self._current_index + 1
-            if next_idx < len(self._active_queue):
-                return self._active_queue[next_idx]
+            if next_idx < len(self._queue_items):
+                return self._queue_items[next_idx].track
             if self._loop_mode == LoopMode.QUEUE or (manual and self._loop_mode == LoopMode.ONE):
-                return self._active_queue[0]
+                return self._queue_items[0].track
             return None
 
     def step_next(self, manual: bool = True) -> Track | None:
         with self._lock:
-            if not self._active_queue:
+            if not self._queue_items:
                 return None
             if not manual and self._loop_mode == LoopMode.ONE and self._current_track:
                 return self._current_track
 
             next_idx = self._current_index + 1
-            if next_idx < len(self._active_queue):
+            if next_idx < len(self._queue_items):
                 self._current_index = next_idx
-                self._current_track = self._active_queue[next_idx]
+                self._current_track = self._queue_items[next_idx].track
                 self._record_history_unlocked(self._current_track)
                 return self._current_track
 
             if self._loop_mode == LoopMode.QUEUE or (manual and self._loop_mode == LoopMode.ONE):
-                if self._shuffle and len(self._active_queue) > 1:
-                    random.shuffle(self._active_queue)
+                if self._shuffle and len(self._queue_items) > 1:
+                    non_radio = [i for i in self._queue_items if i.source != QueueSource.RADIO]
+                    radio = [i for i in self._queue_items if i.source == QueueSource.RADIO]
+                    random.shuffle(non_radio)
+                    self._queue_items = [*non_radio, *radio]
                 self._current_index = 0
-                self._current_track = self._active_queue[0]
+                self._current_track = self._queue_items[0].track
                 self._record_history_unlocked(self._current_track)
                 return self._current_track
 
@@ -575,25 +658,42 @@ class AudioPlayer:
             return None
 
     def step_previous(self) -> Track | None:
-        if self._backend.get_time_pos() > 4.0 and self._current_track is not None:
-            self._backend.seek(-self._backend.get_time_pos())
+        if self._current_track is not None and self._backend.get_time_pos() > 4.0:
+            self._backend.seek_absolute(0.0)
             return None
 
         with self._lock:
-            if not self._active_queue:
+            if not self._queue_items:
                 return None
+            # Estado post-EOF: volver a reproducir la última pista válida
+            if self._current_track is None:
+                target_idx = (
+                    self._current_index
+                    if 0 <= self._current_index < len(self._queue_items)
+                    else len(self._queue_items) - 1
+                )
+                self._current_index = target_idx
+                self._current_track = self._queue_items[target_idx].track
+                self._record_history_unlocked(self._current_track)
+                return self._current_track
+
             prev_idx = self._current_index - 1
             if prev_idx >= 0:
                 self._current_index = prev_idx
-                self._current_track = self._active_queue[prev_idx]
+                self._current_track = self._queue_items[prev_idx].track
                 self._record_history_unlocked(self._current_track)
                 return self._current_track
+
             if self._loop_mode in {LoopMode.QUEUE, LoopMode.ONE}:
-                self._current_index = len(self._active_queue) - 1
-                self._current_track = self._active_queue[self._current_index]
+                self._current_index = len(self._queue_items) - 1
+                self._current_track = self._queue_items[self._current_index].track
                 self._record_history_unlocked(self._current_track)
                 return self._current_track
-            return self._active_queue[0]
+
+            self._current_index = 0
+            self._current_track = self._queue_items[0].track
+            self._backend.seek_absolute(0.0)
+            return None
 
     # --- Reproducción inteligente (Offline Local-First + Streaming) ---
 
@@ -623,9 +723,6 @@ class AudioPlayer:
         self._backend.set_pause(paused)
         return paused
 
-    def seek(self, delta_seconds: float) -> None:
-        self._backend.seek(delta_seconds)
-
     def seek_ratio(self, ratio: float) -> None:
         dur = self._backend.get_duration()
         if dur <= 0 and self._current_track:
@@ -650,32 +747,93 @@ class AudioPlayer:
     def toggle_shuffle(self) -> bool:
         with self._lock:
             self._shuffle = not self._shuffle
-            if not self._linear_queue:
+            if not self._queue_items:
                 return self._shuffle
 
-            current = self._current_track
-            if self._shuffle:
-                if current is not None:
-                    past = self._active_queue[: self._current_index]
-                    future = [
-                        t
-                        for t in self._active_queue[self._current_index + 1 :]
-                        if t.youtube_id != current.youtube_id
-                    ]
-                    random.shuffle(future)
-                    self._active_queue = [*past, current, *future]
-                    self._current_index = len(past)
+            if self._current_track is None or self._current_index < 0:
+                user_items = [i for i in self._queue_items if i.source == QueueSource.USER]
+                radio_items = [i for i in self._queue_items if i.source == QueueSource.RADIO]
+                if self._shuffle:
+                    ctx_items = [i for i in self._queue_items if i.source == QueueSource.CONTEXT]
+                    random.shuffle(ctx_items)
                 else:
-                    shuffled = list(self._linear_queue)
-                    random.shuffle(shuffled)
-                    self._active_queue = shuffled
+                    ctx_items = [
+                        QueueItem(track=t, source=QueueSource.CONTEXT)
+                        for t in self._unshuffled_context
+                    ]
+                self._queue_items = [*user_items, *ctx_items, *radio_items]
+                self._current_index = -1
+                return self._shuffle
+
+            past = self._queue_items[: self._current_index]
+            current_item = self._queue_items[self._current_index]
+            tail = self._queue_items[self._current_index + 1 :]
+
+            # Preservar bloque prioritario USER intacto justo después de la pista actual
+            user_end = 0
+            while user_end < len(tail) and tail[user_end].source == QueueSource.USER:
+                user_end += 1
+            user_block = tail[:user_end]
+            after_user = tail[user_end:]
+
+            future_ctx = [i for i in after_user if i.source == QueueSource.CONTEXT]
+            future_radio = [i for i in after_user if i.source == QueueSource.RADIO]
+            extra_user = [i for i in after_user if i.source == QueueSource.USER]
+
+            if self._shuffle:
+                random.shuffle(future_ctx)
+                self._queue_items = [
+                    *past,
+                    current_item,
+                    *user_block,
+                    *extra_user,
+                    *future_ctx,
+                    *future_radio,
+                ]
+                self._current_index = len(past)
             else:
-                self._active_queue = list(self._linear_queue)
-                if current is not None:
-                    for i, t in enumerate(self._active_queue):
-                        if t.youtube_id == current.youtube_id:
-                            self._current_index = i
-                            break
+                ctx_idx = next(
+                    (
+                        i
+                        for i, t in enumerate(self._unshuffled_context)
+                        if t.youtube_id == current_item.track.youtube_id
+                    ),
+                    None,
+                )
+                if ctx_idx is not None and current_item.source == QueueSource.CONTEXT:
+                    restored_past = [
+                        QueueItem(track=t, source=QueueSource.CONTEXT)
+                        for t in self._unshuffled_context[:ctx_idx]
+                    ]
+                    restored_future = [
+                        QueueItem(track=t, source=QueueSource.CONTEXT)
+                        for t in self._unshuffled_context[ctx_idx + 1 :]
+                    ]
+                    self._queue_items = [
+                        *restored_past,
+                        current_item,
+                        *user_block,
+                        *extra_user,
+                        *restored_future,
+                        *future_radio,
+                    ]
+                    self._current_index = len(restored_past)
+                else:
+                    remaining_ids = {i.track.youtube_id for i in future_ctx}
+                    ordered_ctx = [
+                        QueueItem(track=t, source=QueueSource.CONTEXT)
+                        for t in self._unshuffled_context
+                        if t.youtube_id in remaining_ids
+                    ]
+                    self._queue_items = [
+                        *past,
+                        current_item,
+                        *user_block,
+                        *extra_user,
+                        *ordered_ctx,
+                        *future_radio,
+                    ]
+                    self._current_index = len(past)
             return self._shuffle
 
     def cycle_loop(self) -> LoopMode:
@@ -684,6 +842,18 @@ class AudioPlayer:
             nxt = (order.index(self._loop_mode) + 1) % len(order)
             self._loop_mode = order[nxt]
             return self._loop_mode
+
+    def get_audio_activity(self) -> tuple[bool, float]:
+        """Consulta ligera para el visualizador DSP sin leer time_pos ni duration."""
+        with self._lock:
+            track = self._current_track
+            vol = self._volume
+            muted = self._muted
+        if track is None or muted or vol <= 0:
+            return (False, 0.0)
+        if self._backend.is_idle() or self._backend.get_pause():
+            return (False, 0.0)
+        return (True, vol / 100.0)
 
     def get_status(self) -> PlayerStatus:
         with self._lock:

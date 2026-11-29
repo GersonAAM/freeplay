@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,7 +74,6 @@ class MusicDatabase:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
         try:
             yield conn
             conn.commit()
@@ -85,6 +85,7 @@ class MusicDatabase:
 
     def init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS canciones (
@@ -215,6 +216,54 @@ class MusicDatabase:
                 (ruta_local, youtube_id),
             )
 
+    def hydrate_local_paths(self, tracks: Iterable[Track]) -> None:
+        """Completa ruta_local en lote con una sola consulta SQLite (evita N+1)."""
+        pending = [t for t in tracks if not t.ruta_local]
+        if not pending:
+            return
+        ids = list({t.youtube_id for t in pending})
+        placeholders = ",".join("?" for _ in ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT youtube_id, ruta_local
+                FROM canciones
+                WHERE youtube_id IN ({placeholders})
+                  AND ruta_local IS NOT NULL;
+                """,
+                ids,
+            ).fetchall()
+        local_map = {
+            r["youtube_id"]: r["ruta_local"]
+            for r in rows
+            if r["ruta_local"] and Path(r["ruta_local"]).is_file()
+        }
+        if not local_map:
+            return
+        for track in pending:
+            hit = local_map.get(track.youtube_id)
+            if hit:
+                track.ruta_local = hit
+
+    @staticmethod
+    def _sync_playlist_offline_flag(conn: sqlite3.Connection, playlist_id: int) -> None:
+        rows = conn.execute(
+            """
+            SELECT c.ruta_local
+            FROM playlist_canciones pc
+            JOIN canciones c ON c.id = pc.cancion_id
+            WHERE pc.playlist_id = ?;
+            """,
+            (playlist_id,),
+        ).fetchall()
+        is_offline = bool(rows) and all(
+            bool(r["ruta_local"]) and Path(r["ruta_local"]).is_file() for r in rows
+        )
+        conn.execute(
+            "UPDATE playlists SET offline = ? WHERE id = ?;",
+            (1 if is_offline else 0, playlist_id),
+        )
+
     def get_all_songs(self, search_query: str = "") -> list[Track]:
         query = search_query.strip()
         with self._connect() as conn:
@@ -237,7 +286,16 @@ class MusicDatabase:
 
     def delete_song(self, song_id: int) -> None:
         with self._connect() as conn:
+            affected = [
+                r["playlist_id"]
+                for r in conn.execute(
+                    "SELECT playlist_id FROM playlist_canciones WHERE cancion_id = ?;",
+                    (song_id,),
+                ).fetchall()
+            ]
             conn.execute("DELETE FROM canciones WHERE id = ?;", (song_id,))
+            for pl_id in affected:
+                self._sync_playlist_offline_flag(conn, pl_id)
 
     # --- CRUD Playlists ---
 
@@ -290,16 +348,6 @@ class MusicDatabase:
             conn.execute(
                 "UPDATE playlists SET offline = ? WHERE id = ?;",
                 (1 if offline else 0, playlist_id),
-            )
-
-    def rename_playlist(self, playlist_id: int, nuevo_nombre: str) -> None:
-        clean_name = nuevo_nombre.strip()
-        if not clean_name:
-            raise ValueError("El nombre no puede estar vacio.")
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE playlists SET nombre = ? WHERE id = ?;",
-                (clean_name, playlist_id),
             )
 
     def delete_playlist(self, playlist_id: int) -> None:
@@ -370,13 +418,6 @@ class MusicDatabase:
                 )
             return True
 
-    def add_many_to_playlist(self, playlist_id: int, tracks: list[Track]) -> int:
-        added = 0
-        for track in tracks:
-            if self.add_song_to_playlist(playlist_id, track):
-                added += 1
-        return added
-
     def remove_song_from_playlist(self, playlist_id: int, song_id: int) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -386,6 +427,7 @@ class MusicDatabase:
                 """,
                 (playlist_id, song_id),
             )
+            self._sync_playlist_offline_flag(conn, playlist_id)
 
     def get_playlist_songs(self, playlist_id: int, search_query: str = "") -> list[Track]:
         query = search_query.strip()

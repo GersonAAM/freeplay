@@ -33,6 +33,8 @@ _BRAILLE_DOTS = (
     (0x04, 0x20),
     (0x40, 0x80),
 )
+_BRAILLE_LUT = np.array(_BRAILLE_DOTS, dtype=np.uint16)
+_CIRCLE_STEPS = 720
 
 
 class ShapeMode(StrEnum):
@@ -116,11 +118,9 @@ class AudioCaptureEngine:
 
     def __init__(
         self,
-        is_playing_fn: Callable[[], bool],
-        volume_gain_fn: Callable[[], float],
+        audio_state_fn: Callable[[], tuple[bool, float]],
     ) -> None:
-        self._is_playing_fn = is_playing_fn
-        self._volume_gain_fn = volume_gain_fn
+        self._audio_state_fn = audio_state_fn
 
         self._lock = threading.Lock()
         self._running = False
@@ -257,9 +257,8 @@ class AudioCaptureEngine:
 
     def _synthetic_amplitude_snapshot(self, t: float) -> SpectrumSnapshot:
         """Fallback suave basado en amplitud cuando parec no está disponible."""
-        playing = self._is_playing_fn()
-        gain = self._volume_gain_fn() if playing else 0.0
-        if gain <= 0.001:
+        playing, gain = self._audio_state_fn()
+        if not playing or gain <= 0.001:
             return SpectrumSnapshot(
                 bands=np.zeros(NUM_BANDS, dtype=np.float32),
                 sub_bass=0.0,
@@ -325,14 +324,14 @@ class AudioCaptureEngine:
                         ring[-n:] = samples
 
                     snap = self._compute_fft_snapshot(ring)
-                    if (
-                        snap.rms < 1e-5
-                        and self._is_playing_fn()
-                        and self._volume_gain_fn() > 0.02
-                    ):
-                        silent_while_playing += 1
-                        if silent_while_playing > 75:
-                            snap = self._synthetic_amplitude_snapshot(time.monotonic())
+                    if snap.rms < 1e-5:
+                        playing, gain = self._audio_state_fn()
+                        if playing and gain > 0.02:
+                            silent_while_playing += 1
+                            if silent_while_playing > 75:
+                                snap = self._synthetic_amplitude_snapshot(time.monotonic())
+                        else:
+                            silent_while_playing = 0
                     else:
                         silent_while_playing = 0
 
@@ -361,12 +360,10 @@ class AudioVisualizerWidget(Static):
     def __init__(
         self,
         engine: AudioCaptureEngine,
-        on_state_changed: Callable[[], None] | None = None,
         id: str | None = None,
     ) -> None:
         super().__init__(id=id, markup=False)
         self.engine = engine
-        self._on_state_changed = on_state_changed
 
         self.shape_mode: ShapeMode = ShapeMode.BARS
         self.color_mode: ColorMode = ColorMode.FRECUENCIAS
@@ -376,6 +373,22 @@ class AudioVisualizerWidget(Static):
         self._fall_vel = np.zeros(NUM_BANDS, dtype=np.float32)
         self._peak_caps = np.zeros(NUM_BANDS, dtype=np.float32)
         self._smooth_bass: float = 0.0
+
+        # Geometría angular constante precalculada una sola vez para 30 FPS ligeros
+        thetas = np.linspace(-math.pi, math.pi, _CIRCLE_STEPS, endpoint=False, dtype=np.float32)
+        quad_phase = ((thetas * 2.0 + math.pi) % (2.0 * math.pi)) - math.pi
+        u_sym = (np.abs(quad_phase) / math.pi).astype(np.float32)
+        band_pos = u_sym * (NUM_BANDS - 1)
+        idx_lo = np.floor(band_pos).astype(np.int32)
+
+        self._thetas = thetas
+        self._cos_t = np.cos(thetas).astype(np.float32)
+        self._sin_t = np.sin(thetas).astype(np.float32)
+        self._u_sym = u_sym
+        self._idx_lo = idx_lo
+        self._idx_hi = np.minimum(NUM_BANDS - 1, idx_lo + 1)
+        self._frac = (band_pos - idx_lo).astype(np.float32)
+        self._angle_norm = ((thetas + math.pi) / (2.0 * math.pi)).astype(np.float32)
 
         self._timer: Timer | None = None
         self._active: bool = False
@@ -400,23 +413,17 @@ class AudioVisualizerWidget(Static):
         self.shape_mode = (
             ShapeMode.CIRCLE if self.shape_mode == ShapeMode.BARS else ShapeMode.BARS
         )
-        if self._on_state_changed:
-            self._on_state_changed()
         return self.shape_mode
 
     def cycle_color(self) -> ColorMode:
         order = [ColorMode.FRECUENCIAS, ColorMode.RGB, ColorMode.SOLIDO]
         nxt = (order.index(self.color_mode) + 1) % len(order)
         self.color_mode = order[nxt]
-        if self._on_state_changed:
-            self._on_state_changed()
         return self.color_mode
 
     def select_solid_preset(self, preset: SolidColorPreset) -> None:
         self.solid_preset = preset
         self.color_mode = ColorMode.SOLIDO
-        if self._on_state_changed:
-            self._on_state_changed()
 
     def _step_physics(self, snap: SpectrumSnapshot) -> None:
         target = snap.bands
@@ -581,19 +588,15 @@ class AudioVisualizerWidget(Static):
         cell_energy = np.zeros((canvas_h, width), dtype=np.float32)
         cell_angle = np.zeros((canvas_h, width), dtype=np.float32)
 
-        n_steps = 720
-        thetas = np.linspace(-math.pi, math.pi, n_steps, endpoint=False, dtype=np.float32)
-        # Simetría de 4 cuadrantes para que la expansión de graves mantenga el círculo centrado y redondo
-        quad_phase = ((thetas * 2.0 + math.pi) % (2.0 * math.pi)) - math.pi
-        u_sym = np.abs(quad_phase) / math.pi  # [0.0 .. 1.0] simétrico en los 4 cuadrantes
+        thetas = self._thetas
+        u_sym = self._u_sym
+        cos_t = self._cos_t
+        sin_t = self._sin_t
+        angle_norm = self._angle_norm
 
-        band_pos = u_sym * (NUM_BANDS - 1)
-        idx_lo = np.floor(band_pos).astype(np.int32)
-        idx_hi = np.minimum(NUM_BANDS - 1, idx_lo + 1)
-        frac = band_pos - idx_lo
-        radial_energy = (1.0 - frac) * self._smooth_bands[idx_lo] + frac * self._smooth_bands[
-            idx_hi
-        ]
+        radial_energy = (1.0 - self._frac) * self._smooth_bands[self._idx_lo] + (
+            self._frac * self._smooth_bands[self._idx_hi]
+        )
 
         harmonic = (
             0.045 * np.sin(thetas * 6.0 + now_t * 4.5) * (0.25 + radial_energy)
@@ -602,13 +605,8 @@ class AudioVisualizerWidget(Static):
         r_outer = base_r + max_disp * (radial_energy + harmonic)
         r_inner = base_r * (0.66 - 0.14 * radial_energy)
 
-        cos_t = np.cos(thetas)
-        sin_t = np.sin(thetas)
-        angle_norm = (thetas + math.pi) / (2.0 * math.pi)
-
-        # Grosor de 0.25 filas (1 subpíxel Braille) con x = cx + r * cos(theta) * aspect_ratio
-        radii_layers = (r_outer, r_outer - 0.25, r_inner)
-        for layer_idx, r_arr in enumerate(radii_layers):
+        # Escritura vectorizada de bits Braille (x = cx + r * cos(theta) * aspect_ratio)
+        for layer_idx, r_arr in enumerate((r_outer, r_outer - 0.25, r_inner)):
             x_char = cx + r_arr * cos_t * aspect_ratio
             y_char = cy + r_arr * sin_t
 
@@ -618,26 +616,30 @@ class AudioVisualizerWidget(Static):
 
             vx = px_arr[valid]
             vy = py_arr[valid]
+            cell_x = vx >> 1
+            cell_y = vy >> 2
+            dot_bits = _BRAILLE_LUT[vy & 3, vx & 1]
+
+            np.bitwise_or.at(masks, (cell_y, cell_x), dot_bits)
+
             vu = u_sym[valid]
             ve = radial_energy[valid]
             va = angle_norm[valid]
-
-            cell_x = vx >> 1
-            cell_y = vy >> 2
-            dx = vx & 1
-            dy = vy & 3
-
-            for i in range(len(vx)):
-                cy_i = int(cell_y[i])
-                cx_i = int(cell_x[i])
-                masks[cy_i, cx_i] |= _BRAILLE_DOTS[int(dy[i])][int(dx[i])]
-                if layer_idx == 0 or ve[i] >= cell_energy[cy_i, cx_i]:
-                    cell_freq[cy_i, cx_i] = vu[i]
-                    cell_energy[cy_i, cx_i] = ve[i]
-                    cell_angle[cy_i, cx_i] = va[i]
+            if layer_idx == 0:
+                cell_freq[cell_y, cell_x] = vu
+                cell_energy[cell_y, cell_x] = ve
+                cell_angle[cell_y, cell_x] = va
+            else:
+                stronger = ve >= cell_energy[cell_y, cell_x]
+                if np.any(stronger):
+                    sy = cell_y[stronger]
+                    sx = cell_x[stronger]
+                    cell_freq[sy, sx] = vu[stronger]
+                    cell_energy[sy, sx] = ve[stronger]
+                    cell_angle[sy, sx] = va[stronger]
 
         # Filamentos radiales con la misma compensación geométrica aspect_ratio = 1.9
-        for step_i in range(0, n_steps, 12):
+        for step_i in range(0, _CIRCLE_STEPS, 12):
             e_val = float(radial_energy[step_i])
             if e_val < 0.28:
                 continue
