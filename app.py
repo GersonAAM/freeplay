@@ -412,6 +412,8 @@ class YouTubeMusicTUI(App[None]):
     BINDINGS = [
         Binding("k", "toggle_lyrics", "Letra", show=True),
         Binding("r", "refresh_lyrics", "Re-sincronizar", show=False),
+        Binding("left_square_bracket", "lyrics_earlier", "Letra -0.5s", show=False),
+        Binding("right_square_bracket", "lyrics_later", "Letra +0.5s", show=False),
         Binding("v", "toggle_visualizer", "Visualizador", show=True),
         Binding("f", "cycle_viz_shape", "Forma", show=True),
         Binding("c", "cycle_viz_color", "Color", show=True),
@@ -482,6 +484,7 @@ class YouTubeMusicTUI(App[None]):
         self._lyrics_token: int = 0
         self._current_lyrics: LyricsDocument | None = None
         self._lyrics_loading: bool = False
+        self._lyrics_offset_sec: float = 0.0
 
         # Estado responsivo y caché de polling
         self._width_tier: str = "full"
@@ -559,7 +562,7 @@ class YouTubeMusicTUI(App[None]):
                 # Pestaña de letra sincronizada (Spotify párrafo + Apple Music palabra por palabra)
                 with Vertical(id="lyrics-pane", classes="-hidden"):
                     yield LyricsViewWidget(
-                        playback_state_fn=self.player.get_smooth_playback_state,
+                        playback_state_fn=self._get_playback_state_for_lyrics,
                         lyrics_state_fn=self._get_lyrics_state,
                         on_seek_seconds=self.player.seek_to_seconds,
                         id="lyrics-view",
@@ -569,7 +572,7 @@ class YouTubeMusicTUI(App[None]):
                 with Vertical(id="visualizer-pane", classes="-hidden"):
                     yield AudioVisualizerWidget(
                         engine=self.audio_engine,
-                        playback_state_fn=self.player.get_smooth_playback_state,
+                        playback_state_fn=self._get_playback_state_for_lyrics,
                         lyrics_state_fn=self._get_lyrics_state,
                         on_seek_seconds=self.player.seek_to_seconds,
                         id="audio-visualizer",
@@ -609,7 +612,7 @@ class YouTubeMusicTUI(App[None]):
         self._load_library_view()
         self._update_volume_ui(75, False)
         table.focus()
-        self.set_interval(0.4, self._poll_player_status)
+        self.set_interval(0.25, self._poll_player_status)
 
         if self._start_mode == "visualizer":
             self.action_toggle_visualizer()
@@ -857,7 +860,9 @@ class YouTubeMusicTUI(App[None]):
         elif self.active_view == ViewKind.SEARCH_RESULTS:
             hint.update(Text("[Enter] Play + Radio  [q] Encolar  [a] Guardar"))
         elif self.active_view == ViewKind.LYRICS:
-            hint.update(Text("[Arriba/Abajo] Saltar verso  [r] Re-sincronizar  [z] Solo Letra  [k] Volver"))
+            hint.update(
+                Text("[Arriba/Abajo] Verso  [[ / ]] Ajuste +/-0.5s  [r] Re-sincronizar  [z] Solo Letra")
+            )
         else:
             hint.update(Text("[Enter] Play  [q] Encolar  [a] Guardar  [d] Quitar"))
 
@@ -1713,11 +1718,49 @@ class YouTubeMusicTUI(App[None]):
     def _get_lyrics_state(self) -> tuple[LyricsDocument | None, bool]:
         return (self._current_lyrics, self._lyrics_loading)
 
+    def _get_playback_state_for_lyrics(self) -> tuple[Track | None, float, float, bool]:
+        track, pos, dur, playing = self.player.get_smooth_playback_state()
+        if track is None:
+            return (None, 0.0, 0.0, False)
+        adj_pos = max(0.0, pos + self._lyrics_offset_sec)
+        if dur > 0:
+            adj_pos = min(dur, adj_pos)
+        return (track, adj_pos, dur, playing)
+
+    def _nudge_lyrics_offset(self, delta_sec: float) -> None:
+        if self.player.current_track is None:
+            return
+        self._lyrics_offset_sec = max(-30.0, min(30.0, round(self._lyrics_offset_sec + delta_sec, 2)))
+        lw = self.query_one("#lyrics-view", LyricsViewWidget)
+        lw._last_frame_key = None
+        if self.active_view == ViewKind.LYRICS:
+            lw._tick_frame()
+        viz = self.query_one("#audio-visualizer", AudioVisualizerWidget)
+        viz._last_karaoke_key = None
+        if self.active_view == ViewKind.VISUALIZER and viz.shape_mode == ShapeMode.KARAOKE:
+            viz._tick_frame()
+        if self.window_mode != WindowLayoutMode.SOLO_VISUAL:
+            sign = "+" if self._lyrics_offset_sec > 0 else ""
+            self.notify(
+                f"[~] Sincronizacion de letra: {sign}{self._lyrics_offset_sec:.1f}s",
+                timeout=1.6,
+            )
+
+    def action_lyrics_earlier(self) -> None:
+        """[[] Retrasa/adelanta -0.5s la sincronizacion de letra."""
+        self._nudge_lyrics_offset(-0.5)
+
+    def action_lyrics_later(self) -> None:
+        """[]] Ajusta +0.5s la sincronizacion de letra."""
+        self._nudge_lyrics_offset(0.5)
+
     def _load_lyrics_for_track(self, track: Track, force_refresh: bool = False) -> None:
         """Carga letra verificada desde RAM/SQLite en 0ms, o re-verifica en segundo plano."""
         self._lyrics_token += 1
         token = self._lyrics_token
         legacy_fallback: str | None = None
+        if not force_refresh:
+            self._lyrics_offset_sec = 0.0
 
         if force_refresh:
             self.lyrics_service.invalidate(track.youtube_id)
@@ -1761,7 +1804,7 @@ class YouTubeMusicTUI(App[None]):
             legacy_fallback=legacy_fallback,
         )
 
-    @work(thread=True, exclusive=True, group="lyrics_fetch")
+    @work(thread=True, group="lyrics_fetch")
     def _fetch_lyrics_worker(
         self,
         track: Track,
@@ -1769,6 +1812,8 @@ class YouTubeMusicTUI(App[None]):
         force_refresh: bool = False,
         legacy_fallback: str | None = None,
     ) -> None:
+        if token != self._lyrics_token:
+            return
         try:
             doc = self.lyrics_service.fetch_lyrics(
                 track,
@@ -1805,6 +1850,8 @@ class YouTubeMusicTUI(App[None]):
                     raw_text="",
                     network_verified=False,
                 )
+        if token != self._lyrics_token:
+            return
         self.call_from_thread(self._commit_lyrics_result, doc, token)
 
     def action_refresh_lyrics(self) -> None:
@@ -1840,6 +1887,13 @@ class YouTubeMusicTUI(App[None]):
         self._play_token += 1
         token = self._play_token
         self._preloaded_target_id = None
+
+        # Corte atómico: detiene la pista anterior y resetea el reloj antes de cargar letra o stream
+        self.player.prepare_track_switch(track)
+        self.query_one("#track-progress", TrackProgressBar).set_ratio(0.0)
+        if self._last_elapsed_txt != "00:00":
+            self._last_elapsed_txt = "00:00"
+            self.query_one("#time-elapsed", Label).update(Text("00:00"))
         self._load_lyrics_for_track(track)
 
         # Si la pista no trae ruta_local en memoria, consultar SQLite o disco offline
@@ -1924,6 +1978,8 @@ class YouTubeMusicTUI(App[None]):
         nxt = self.player.step_next(manual=False)
         if nxt is not None and nxt.youtube_id != track.youtube_id:
             self._start_playback(nxt)
+        else:
+            self._reset_now_playing_ui()
 
     @work(thread=True, exclusive=True, group="yt_preload")
     def _preload_next_worker(self, next_track: Track) -> None:
@@ -1953,8 +2009,7 @@ class YouTubeMusicTUI(App[None]):
                 seed, self._radio_token, auto_play_on_arrival=True
             )
         else:
-            self._update_transport_buttons(paused=True)
-            self.query_one("#track-progress", TrackProgressBar).set_ratio(0.0)
+            self._reset_now_playing_ui()
 
     def _reset_now_playing_ui(self) -> None:
         self._lyrics_token += 1
@@ -2024,10 +2079,15 @@ class YouTubeMusicTUI(App[None]):
         vol_lbl.update(txt)
 
     def _poll_player_status(self) -> None:
+        if not self.is_running:
+            return
         status = self.player.get_status()
-        pbar = self.query_one("#track-progress", TrackProgressBar)
-        elapsed_lbl = self.query_one("#time-elapsed", Label)
-        total_lbl = self.query_one("#time-total", Label)
+        try:
+            pbar = self.query_one("#track-progress", TrackProgressBar)
+            elapsed_lbl = self.query_one("#time-elapsed", Label)
+            total_lbl = self.query_one("#time-total", Label)
+        except Exception:
+            return
 
         if status.current_track is None:
             pbar.set_ratio(0.0)
@@ -2038,6 +2098,21 @@ class YouTubeMusicTUI(App[None]):
                 self._last_total_txt = "00:00"
                 total_lbl.update(Text("00:00"))
             return
+
+        if status.duration > 0 and status.current_track.duracion <= 0:
+            status.current_track.duracion = int(round(status.duration))
+            if (
+                self._current_lyrics is not None
+                and self._current_lyrics.youtube_id == status.current_track.youtube_id
+                and not self._current_lyrics.synced
+                and self._current_lyrics.raw_text
+            ):
+                self._current_lyrics = parse_lyrics_payload(
+                    status.current_track.youtube_id,
+                    self._current_lyrics.raw_text,
+                    duration=status.duration,
+                    source=self._current_lyrics.source,
+                )
 
         pbar.set_ratio(status.progress_ratio)
         elapsed_txt = format_seconds(status.time_pos)

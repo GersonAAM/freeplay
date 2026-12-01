@@ -25,6 +25,7 @@ LYRICS_CACHE_TAG = "[fp_ver:2]"
 _LRC_LINE_RE = re.compile(r"^\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\](.*)$")
 _LRC_MULTI_TS_RE = re.compile(r"\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]")
 _LRC_META_TAG_RE = re.compile(r"^\[[a-zA-Z_]{2,14}:[^\]]*\]$")
+_LRC_OFFSET_RE = re.compile(r"^\[offset:\s*([+-]?\d+)\s*\]$", re.IGNORECASE)
 _ENHANCED_WORD_RE = re.compile(r"<(\d{1,3}):(\d{2}(?:\.\d{1,3})?)>\s*([^<]+)")
 _MUSIC_SYMBOL_RE = re.compile(r"[\u2669-\u266f]+")
 _FEAT_RE = re.compile(r"\s*[\(\[]?\b(?:feat|ft|featuring)\.?\b[^\)\]]*[\)\]]?", re.IGNORECASE)
@@ -281,8 +282,19 @@ def parse_lyrics_payload(
             raw_text="",
         )
 
+    offset_sec = 0.0
+    raw_lines = cleaned_payload.splitlines()
+    for raw_line in raw_lines:
+        m_off = _LRC_OFFSET_RE.match(raw_line.strip())
+        if m_off:
+            try:
+                offset_sec = int(m_off.group(1)) / 1000.0
+            except ValueError:
+                offset_sec = 0.0
+            break
+
     timed_entries: list[tuple[float, str]] = []
-    for raw_line in cleaned_payload.splitlines():
+    for raw_line in raw_lines:
         line = raw_line.strip()
         if not line:
             continue
@@ -293,7 +305,7 @@ def parse_lyrics_payload(
         content_start = matches[-1].end()
         body = line[content_start:].strip()
         for m in matches:
-            ts = _ts_to_seconds(m.group(1), m.group(2))
+            ts = max(0.0, _ts_to_seconds(m.group(1), m.group(2)) - offset_sec)
             timed_entries.append((ts, body))
 
     if timed_entries:
@@ -312,18 +324,20 @@ def parse_lyrics_payload(
                 words: list[LyricWord] = []
                 text_parts: list[str] = []
                 for w_idx, wm in enumerate(enhanced_matches):
-                    w_start = _ts_to_seconds(wm.group(1), wm.group(2))
+                    w_start = max(0.0, _ts_to_seconds(wm.group(1), wm.group(2)) - offset_sec)
                     w_text = _clean_lyric_text(wm.group(3))
                     if not w_text:
                         continue
                     if w_idx + 1 < len(enhanced_matches):
-                        w_end = max(
-                            w_start + 0.08,
+                        next_w_ts = max(
+                            0.0,
                             _ts_to_seconds(
                                 enhanced_matches[w_idx + 1].group(1),
                                 enhanced_matches[w_idx + 1].group(2),
-                            ),
+                            )
+                            - offset_sec,
                         )
+                        w_end = max(w_start + 0.08, next_w_ts)
                     else:
                         w_end = max(w_start + 0.25, min(next_start, w_start + 1.2))
                     for sub_tok in w_text.split():
@@ -524,7 +538,7 @@ class LyricsService:
         spec: _SearchSpec,
         track_flags: set[str],
         target_dur: float,
-    ) -> tuple[float, str | None, str | None] | None:
+    ) -> tuple[float, str | None, str | None, float] | None:
         if item.get("instrumental") is True and "instrumental" not in track_flags:
             return None
 
@@ -564,32 +578,22 @@ class LyricsService:
         cand_dur = float(item.get("duration") or 0)
         if target_dur > 0 and cand_dur > 0:
             diff = abs(cand_dur - target_dur)
-            if "live" in track_flags and "live" not in cand_flags and diff > 12.0:
-                synced_txt = ""
-            if diff > 25.0:
+            if diff > 12.0:
                 synced_txt = ""
             if diff > 45.0:
                 plain_txt = ""
         else:
             diff = -1.0
 
-        if synced_txt and target_dur > 0 and max_lrc_timestamp(synced_txt) > target_dur + 18.0:
+        if synced_txt and target_dur > 0 and max_lrc_timestamp(synced_txt) > target_dur + 12.0:
             synced_txt = ""
 
         if not synced_txt and not plain_txt:
             return None
 
-        dur_bonus = 0.0
-        if diff >= 0.0:
-            if diff <= 4.0:
-                dur_bonus = 25.0
-            elif diff <= 10.0:
-                dur_bonus = 15.0
-            elif diff <= 20.0:
-                dur_bonus = 5.0
-
+        dur_bonus = max(0.0, 35.0 - diff * 3.0) if diff >= 0.0 else 0.0
         score = title_sim * 60.0 + artist_sim * 40.0 + dur_bonus
-        return (score, synced_txt or None, plain_txt or None)
+        return (score, synced_txt or None, plain_txt or None, diff)
 
     @staticmethod
     def _http_get_json(url: str, timeout: float = 5.0) -> object:
@@ -609,17 +613,17 @@ class LyricsService:
         duration_hint: float,
         extra_artist: str | None = None,
         extra_track: str | None = None,
-    ) -> tuple[str | None, str | None, bool]:
-        """Retorna `(synced_lrc, plain_lyrics, network_ok)` desde LRCLIB con validación estricta."""
+    ) -> tuple[str | None, str | None, bool, float]:
+        """Retorna `(synced_lrc, plain_lyrics, network_ok, synced_diff)` desde LRCLIB."""
         specs = self._build_search_specs(
             track, extra_artist=extra_artist, extra_track=extra_track
         )
         if not specs:
-            return (None, None, True)
+            return (None, None, True, -1.0)
 
         target_dur = duration_hint if duration_hint > 0 else float(track.duracion or 0)
         track_flags = _extract_version_flags(extra_track or track.titulo)
-        best_synced: tuple[float, str] | None = None
+        best_synced: tuple[float, str, float] | None = None
         best_plain: tuple[float, str] | None = None
         network_ok = False
 
@@ -649,19 +653,29 @@ class LyricsService:
                     scored = self._score_lrclib_item(item, spec, track_flags, target_dur)
                     if scored is None:
                         continue
-                    score, synced_txt, plain_txt = scored
+                    score, synced_txt, plain_txt, diff = scored
                     if synced_txt and (best_synced is None or score > best_synced[0]):
-                        best_synced = (score, synced_txt)
+                        best_synced = (score, synced_txt, diff)
                     if plain_txt and (best_plain is None or score > best_plain[0]):
                         best_plain = (score, plain_txt)
 
-                if best_synced is not None and best_synced[0] >= 115.0:
-                    return (best_synced[1], best_plain[1] if best_plain else None, network_ok)
+                if (
+                    best_synced is not None
+                    and best_synced[0] >= 125.0
+                    and (best_synced[2] < 0.0 or best_synced[2] <= 3.0)
+                ):
+                    return (
+                        best_synced[1],
+                        best_plain[1] if best_plain else None,
+                        network_ok,
+                        best_synced[2],
+                    )
 
         return (
             best_synced[1] if best_synced else None,
             best_plain[1] if best_plain else None,
             network_ok,
+            best_synced[2] if best_synced else -1.0,
         )
 
     def _inspect_youtube_video(
@@ -762,9 +776,9 @@ class LyricsService:
                 return cached
 
         dur = duration_hint if duration_hint > 0 else float(track.duracion or 0)
-        synced_lrc, plain_txt, lrclib_ok = self._search_lrclib(track, dur)
+        synced_lrc, plain_txt, lrclib_ok, synced_diff = self._search_lrclib(track, dur)
 
-        if synced_lrc:
+        if synced_lrc and (dur <= 0 or synced_diff < 0.0 or synced_diff <= 6.0):
             tagged = tag_verified_lyrics(synced_lrc)
             doc = parse_lyrics_payload(track.youtube_id, tagged, dur, source="LRCLIB")
             self.put_cached(doc)
@@ -774,17 +788,30 @@ class LyricsService:
         if yt_artist:
             channel_artists = tuple(_extract_artists(track.canal))
             if _artist_similarity(channel_artists, yt_artist) < 0.78:
-                s2, p2, ok2 = self._search_lrclib(
+                s2, p2, ok2, d2 = self._search_lrclib(
                     track, dur, extra_artist=yt_artist, extra_track=yt_track
                 )
                 lrclib_ok = lrclib_ok or ok2
-                if s2:
-                    tagged = tag_verified_lyrics(s2)
-                    doc = parse_lyrics_payload(track.youtube_id, tagged, dur, source="LRCLIB")
-                    self.put_cached(doc)
-                    return doc
+                if s2 and (
+                    not synced_lrc
+                    or (d2 >= 0.0 and (synced_diff < 0.0 or d2 < synced_diff))
+                ):
+                    synced_lrc = s2
+                    synced_diff = d2
                 if p2 and not plain_txt:
                     plain_txt = p2
+
+        if yt_lrc and (not synced_lrc or (synced_diff > 6.0)):
+            tagged = tag_verified_lyrics(yt_lrc)
+            doc = parse_lyrics_payload(track.youtube_id, tagged, dur, source="YouTube")
+            self.put_cached(doc)
+            return doc
+
+        if synced_lrc:
+            tagged = tag_verified_lyrics(synced_lrc)
+            doc = parse_lyrics_payload(track.youtube_id, tagged, dur, source="LRCLIB")
+            self.put_cached(doc)
+            return doc
 
         if yt_lrc:
             tagged = tag_verified_lyrics(yt_lrc)
@@ -915,6 +942,9 @@ def compute_karaoke_frame_key(
 ) -> tuple[object, ...]:
     """Clave ligera para evitar redibujos redundantes cuando ninguna palabra cambió."""
     track_id = track.youtube_id if track else None
+    if track is not None and doc is not None and doc.youtube_id != track.youtube_id:
+        doc = None
+        loading = True
     if doc is None or not doc.lines or loading or track is None:
         return (width, height, track_id, loading, None, -1, -1, color_mode_name, solid_hex, show_header)
 
@@ -977,6 +1007,9 @@ def render_karaoke_view(
             ":: Reproduce una cancion para ver su letra en vivo ::",
             style="#6c7086",
         )
+    if doc is not None and doc.youtube_id != track.youtube_id:
+        doc = None
+        loading = True
     if loading:
         return _centered_status(
             f":: [..] Sincronizando letra: {track.titulo[:42]} ::",

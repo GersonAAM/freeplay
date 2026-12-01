@@ -77,10 +77,18 @@ class PlayerStatus:
 class _LibMpvBackend:
     """Backend primario basado en python-mpv (libmpv)."""
 
-    def __init__(self, on_eof: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        on_eof: Callable[[int], None],
+        on_playback_restart: Callable[[int], None] | None = None,
+    ) -> None:
         import mpv  # type: ignore[import-untyped]
 
         self._on_eof = on_eof
+        self._on_playback_restart = on_playback_restart
+        self._state_lock = threading.Lock()
+        self._play_seq: int = 0
+        self._file_loaded: bool = False
         self._player = mpv.MPV(
             video=False,
             ytdl=False,
@@ -90,11 +98,32 @@ class _LibMpvBackend:
             volume=75,
         )
 
+        @self._player.event_callback("start-file")
+        def _handle_start_file(_event: object) -> None:
+            with self._state_lock:
+                self._file_loaded = False
+
+        @self._player.event_callback("file-loaded")
+        def _handle_file_loaded(_event: object) -> None:
+            with self._state_lock:
+                self._file_loaded = True
+
+        @self._player.event_callback("playback-restart")
+        def _handle_playback_restart(_event: object) -> None:
+            with self._state_lock:
+                self._file_loaded = True
+                seq = self._play_seq
+            if seq > 0 and self._on_playback_restart is not None:
+                self._on_playback_restart(seq)
+
         @self._player.event_callback("end-file")
         def _handle_end_file(event: object) -> None:
             reason = self._extract_end_reason(event)
-            if reason == "eof":
-                self._on_eof()
+            with self._state_lock:
+                self._file_loaded = False
+                seq = self._play_seq
+            if reason == "eof" and seq > 0:
+                self._on_eof(seq)
 
     @staticmethod
     def _extract_end_reason(event: object) -> str:
@@ -115,7 +144,10 @@ class _LibMpvBackend:
             pass
         return "other"
 
-    def play_url(self, url: str, headers: dict[str, str]) -> None:
+    def play_url(self, url: str, headers: dict[str, str], play_seq: int = 0) -> None:
+        with self._state_lock:
+            self._play_seq = play_seq
+            self._file_loaded = False
         if headers:
             self._player["http-header-fields"] = [f"{k}: {v}" for k, v in headers.items()]
         else:
@@ -136,10 +168,15 @@ class _LibMpvBackend:
         return bool(self._player.pause)
 
     def stop(self) -> None:
+        with self._state_lock:
+            self._play_seq = 0
+            self._file_loaded = False
         self._player.command("stop")
 
     def get_time_pos(self) -> float:
-        val = self._player.time_pos
+        val = getattr(self._player, "playback_time", None)
+        if val is None:
+            val = self._player.time_pos
         return float(val) if val is not None else 0.0
 
     def get_duration(self) -> float:
@@ -148,6 +185,23 @@ class _LibMpvBackend:
 
     def is_idle(self) -> bool:
         return bool(self._player.idle_active)
+
+    def get_playback_snapshot(self) -> tuple[bool, bool, bool, bool, float | None, float]:
+        """Retorna (idle, paused, core_idle, file_loaded, raw_time, duration)."""
+        with self._state_lock:
+            file_loaded = self._file_loaded
+        idle = bool(self._player.idle_active)
+        if idle:
+            return (True, False, True, False, None, 0.0)
+        paused = bool(self._player.pause)
+        core_idle = bool(getattr(self._player, "core_idle", False))
+        raw_pb = getattr(self._player, "playback_time", None)
+        if raw_pb is None:
+            raw_pb = self._player.time_pos
+        raw_time = float(raw_pb) if raw_pb is not None else None
+        dur_val = self._player.duration
+        duration = float(dur_val) if dur_val is not None else 0.0
+        return (False, paused, core_idle, file_loaded, raw_time, duration)
 
     def set_volume(self, volume: int) -> None:
         self._player.volume = volume
@@ -171,13 +225,21 @@ class _LibMpvBackend:
 class _IpcMpvBackend:
     """Backend alternativo por subproceso mpv + socket JSON IPC (/tmp/mpv-socket)."""
 
-    def __init__(self, on_eof: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        on_eof: Callable[[int], None],
+        on_playback_restart: Callable[[int], None] | None = None,
+    ) -> None:
         mpv_bin = shutil.which("mpv")
         if not mpv_bin:
             raise RuntimeError(
                 "No se encontro el binario 'mpv'. Instalalo en Fedora con: sudo dnf install mpv"
             )
         self._on_eof = on_eof
+        self._on_playback_restart = on_playback_restart
+        self._state_lock = threading.Lock()
+        self._play_seq: int = 0
+        self._file_loaded: bool = False
         self._socket_path = Path(f"/tmp/mpv-socket-{os.getpid()}")
         if self._socket_path.exists():
             self._socket_path.unlink(missing_ok=True)
@@ -228,8 +290,25 @@ class _IpcMpvBackend:
                             msg = json.loads(line.decode("utf-8", errors="ignore"))
                         except json.JSONDecodeError:
                             continue
-                        if msg.get("event") == "end-file" and msg.get("reason") == "eof":
-                            self._on_eof()
+                        ev_name = msg.get("event")
+                        if ev_name == "start-file":
+                            with self._state_lock:
+                                self._file_loaded = False
+                        elif ev_name == "file-loaded":
+                            with self._state_lock:
+                                self._file_loaded = True
+                        elif ev_name == "playback-restart":
+                            with self._state_lock:
+                                self._file_loaded = True
+                                seq = self._play_seq
+                            if seq > 0 and self._on_playback_restart is not None:
+                                self._on_playback_restart(seq)
+                        elif ev_name == "end-file":
+                            with self._state_lock:
+                                self._file_loaded = False
+                                seq = self._play_seq
+                            if msg.get("reason") == "eof" and seq > 0:
+                                self._on_eof(seq)
         except OSError:
             pass
 
@@ -263,7 +342,10 @@ class _IpcMpvBackend:
                 return None
         return None
 
-    def play_url(self, url: str, headers: dict[str, str]) -> None:
+    def play_url(self, url: str, headers: dict[str, str], play_seq: int = 0) -> None:
+        with self._state_lock:
+            self._play_seq = play_seq
+            self._file_loaded = False
         self._command(
             "set_property",
             "http-header-fields",
@@ -282,10 +364,15 @@ class _IpcMpvBackend:
         return bool(self._command("get_property", "pause"))
 
     def stop(self) -> None:
+        with self._state_lock:
+            self._play_seq = 0
+            self._file_loaded = False
         self._command("stop")
 
     def get_time_pos(self) -> float:
-        val = self._command("get_property", "time-pos")
+        val = self._command("get_property", "playback-time")
+        if not isinstance(val, (int, float)):
+            val = self._command("get_property", "time-pos")
         return float(val) if isinstance(val, (int, float)) else 0.0
 
     def get_duration(self) -> float:
@@ -295,6 +382,22 @@ class _IpcMpvBackend:
     def is_idle(self) -> bool:
         val = self._command("get_property", "idle-active")
         return True if val is None else bool(val)
+
+    def get_playback_snapshot(self) -> tuple[bool, bool, bool, bool, float | None, float]:
+        with self._state_lock:
+            file_loaded = self._file_loaded
+        idle = self.is_idle()
+        if idle:
+            return (True, False, True, False, None, 0.0)
+        paused = self.get_pause()
+        core_val = self._command("get_property", "core-idle")
+        core_idle = bool(core_val) if core_val is not None else False
+        raw_pb = self._command("get_property", "playback-time")
+        if not isinstance(raw_pb, (int, float)):
+            raw_pb = self._command("get_property", "time-pos")
+        raw_time = float(raw_pb) if isinstance(raw_pb, (int, float)) else None
+        duration = self.get_duration()
+        return (False, paused, core_idle, file_loaded, raw_time, duration)
 
     def set_volume(self, volume: int) -> None:
         self._command("set_property", "volume", volume)
@@ -328,10 +431,20 @@ class AudioPlayer:
         self._on_track_finished = on_track_finished
 
         try:
-            self._backend: _LibMpvBackend | _IpcMpvBackend = _LibMpvBackend(self._handle_eof)
+            try:
+                self._backend: _LibMpvBackend | _IpcMpvBackend = _LibMpvBackend(
+                    self._handle_eof, self._handle_playback_restart
+                )
+            except TypeError:
+                self._backend = _LibMpvBackend(self._handle_eof)  # type: ignore[call-arg]
             self.backend_name = "python-mpv"
         except (ImportError, OSError):
-            self._backend = _IpcMpvBackend(self._handle_eof)
+            try:
+                self._backend = _IpcMpvBackend(
+                    self._handle_eof, self._handle_playback_restart
+                )
+            except TypeError:
+                self._backend = _IpcMpvBackend(self._handle_eof)  # type: ignore[call-arg]
             self.backend_name = "mpv-ipc"
 
         self._queue_items: list[QueueItem] = []
@@ -346,15 +459,53 @@ class AudioPlayer:
         self._muted: bool = False
         self._eq_gains: list[int] = [0, 0, 0, 0, 0]
         self._eq_preset_name: str = "Plano"
+        self._play_seq_counter: int = 0
+        self._active_play_seq: int = 0
+        self._last_eof_dispatched_seq: int = -1
+        self._loading_stream: bool = False
         self._clock_pos: float = 0.0
         self._clock_mono: float = time.monotonic()
         self._clock_dur: float = 0.0
         self._clock_playing: bool = False
         self._backend.set_volume(self._volume)
 
-    def _handle_eof(self) -> None:
+    def _handle_eof(self, seq: int = 0) -> None:
+        with self._lock:
+            if self._loading_stream or self._active_play_seq <= 0:
+                return
+            if seq > 0 and seq != self._active_play_seq:
+                return
+            if self._last_eof_dispatched_seq == self._active_play_seq:
+                return
+            self._last_eof_dispatched_seq = self._active_play_seq
+            self._clock_playing = False
+            self._clock_mono = time.monotonic()
         if self._on_track_finished is not None:
             self._on_track_finished()
+
+    def _handle_playback_restart(self, seq: int = 0) -> None:
+        with self._lock:
+            if self._loading_stream or (seq > 0 and seq != self._active_play_seq):
+                return
+            track = self._current_track
+        if track is None or not hasattr(self._backend, "get_playback_snapshot"):
+            return
+        try:
+            idle, paused, core_idle, file_loaded, raw_time, mpv_dur = (
+                self._backend.get_playback_snapshot()
+            )
+        except Exception:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if self._loading_stream or (seq > 0 and seq != self._active_play_seq):
+                return
+            if not idle and file_loaded and raw_time is not None:
+                self._clock_pos = max(0.0, raw_time)
+                if mpv_dur > 0:
+                    self._clock_dur = mpv_dur
+                self._clock_playing = not paused and not core_idle
+                self._clock_mono = now
 
     def _record_history_unlocked(self, track: Track) -> None:
         self._recent_history = deque(
@@ -707,6 +858,27 @@ class AudioPlayer:
 
     # --- Reproducción inteligente (Offline Local-First + Streaming) ---
 
+    def _invoke_backend_play(self, url: str, headers: dict[str, str], play_seq: int) -> None:
+        try:
+            self._backend.play_url(url, headers, play_seq=play_seq)
+        except TypeError:
+            self._backend.play_url(url, headers)  # type: ignore[call-arg]
+
+    def prepare_track_switch(self, track: Track) -> int:
+        """Corta de inmediato el audio anterior, resetea el reloj y desarma EOFs rezagados."""
+        with self._lock:
+            self._play_seq_counter += 1
+            seq = self._play_seq_counter
+            self._active_play_seq = 0
+            self._loading_stream = True
+            self._current_track = track
+            self._clock_pos = 0.0
+            self._clock_dur = float(track.duracion or 0)
+            self._clock_playing = False
+            self._clock_mono = time.monotonic()
+        self._backend.stop()
+        return seq
+
     def play_local_if_available(self, track: Track) -> bool:
         """Si ruta_local existe en disco, reproduce de inmediato sin consultar YouTube."""
         if not track.ruta_local:
@@ -715,26 +887,34 @@ class AudioPlayer:
         if not local_file.is_file() or local_file.stat().st_size <= 0:
             return False
         with self._lock:
+            self._play_seq_counter += 1
+            seq = self._play_seq_counter
+            self._active_play_seq = seq
+            self._loading_stream = False
             self._current_track = track
             self._record_history_unlocked(track)
             self._clock_pos = 0.0
             self._clock_dur = float(track.duracion or 0)
-            self._clock_playing = True
+            self._clock_playing = False
             self._clock_mono = time.monotonic()
-        self._backend.play_url(str(local_file), {})
+        self._invoke_backend_play(str(local_file), {}, seq)
         return True
 
     def start_resolved_stream(self, track: Track, resolved: ResolvedStream) -> None:
         with self._lock:
             if resolved.duration > 0 and track.duracion <= 0:
                 track.duracion = resolved.duration
+            self._play_seq_counter += 1
+            seq = self._play_seq_counter
+            self._active_play_seq = seq
+            self._loading_stream = False
             self._current_track = track
             self._record_history_unlocked(track)
             self._clock_pos = 0.0
             self._clock_dur = float(track.duracion or resolved.duration or 0)
-            self._clock_playing = True
+            self._clock_playing = False
             self._clock_mono = time.monotonic()
-        self._backend.play_url(resolved.stream_url, resolved.http_headers)
+        self._invoke_backend_play(resolved.stream_url, resolved.http_headers, seq)
 
     def toggle_pause(self) -> bool:
         paused = not self._backend.get_pause()
@@ -909,25 +1089,67 @@ class AudioPlayer:
             muted = self._muted
             shuffle = self._shuffle
             loop_mode = self._loop_mode
+            loading = self._loading_stream
+            seq_before = self._active_play_seq
 
-        idle = self._backend.is_idle()
-        paused = self._backend.get_pause() if not idle else False
-        time_pos = self._backend.get_time_pos() if not idle else 0.0
-        mpv_dur = self._backend.get_duration() if not idle else 0.0
-        duration = mpv_dur if mpv_dur > 0 else float(track.duracion if track else 0)
-        is_playing = track is not None and not idle and not paused
+        if loading and track is not None:
+            dur = float(track.duracion or 0)
+            with self._lock:
+                self._clock_pos = 0.0
+                self._clock_dur = dur
+                self._clock_playing = False
+                self._clock_mono = time.monotonic()
+            return PlayerStatus(
+                current_track=track,
+                is_playing=False,
+                is_paused=False,
+                time_pos=0.0,
+                duration=dur,
+                progress_ratio=0.0,
+                volume=vol,
+                muted=muted,
+                shuffle=shuffle,
+                loop_mode=loop_mode,
+            )
+
+        if hasattr(self._backend, "get_playback_snapshot"):
+            idle, paused, core_idle, file_loaded, raw_time, mpv_dur = (
+                self._backend.get_playback_snapshot()
+            )
+            duration = (
+                mpv_dur
+                if (file_loaded and mpv_dur > 0)
+                else float(track.duracion if track else 0)
+            )
+            if track is not None and not idle and file_loaded and raw_time is not None:
+                time_pos = max(0.0, raw_time)
+                actually_playing = not paused and not core_idle
+            else:
+                time_pos = 0.0
+                actually_playing = False
+            ui_playing = track is not None and not idle and not paused
+        else:
+            idle = self._backend.is_idle()
+            paused = self._backend.get_pause() if not idle else False
+            time_pos = self._backend.get_time_pos() if not idle else 0.0
+            mpv_dur = self._backend.get_duration() if not idle else 0.0
+            duration = mpv_dur if mpv_dur > 0 else float(track.duracion if track else 0)
+            actually_playing = track is not None and not idle and not paused
+            ui_playing = actually_playing
+
         ratio = (time_pos / duration) if duration > 0 else 0.0
         ratio = max(0.0, min(1.0, ratio))
 
         with self._lock:
-            self._clock_pos = time_pos
-            self._clock_dur = duration
-            self._clock_playing = is_playing
-            self._clock_mono = time.monotonic()
+            if not self._loading_stream and self._active_play_seq == seq_before:
+                self._clock_pos = time_pos
+                self._clock_dur = duration
+                self._clock_playing = actually_playing
+                self._clock_mono = time.monotonic()
 
         return PlayerStatus(
             current_track=track,
-            is_playing=is_playing,
+            is_playing=ui_playing,
             is_paused=paused,
             time_pos=time_pos,
             duration=duration,
