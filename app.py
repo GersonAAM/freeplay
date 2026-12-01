@@ -84,9 +84,10 @@ class TrackProgressBar(Static):
         filled = max(0, min(w, filled))
         bar = Text()
         if filled > 0:
-            bar.append("━" * filled, style="bold #cba6f7")
+            bar.append("━" * max(0, filled - 1), style="bold #cba6f7")
+            bar.append("●", style="bold #f5c2e7")
         if filled < w:
-            bar.append("━" * (w - filled), style="#3b3854")
+            bar.append("─" * (w - filled), style="#313244")
         self._drawn = True
         self.update(bar)
 
@@ -477,12 +478,12 @@ class YouTubeMusicTUI(App[None]):
                         classes="nav-btn -active",
                     )
                     yield Button(
-                        Text("[>] Cola Actual (0)"),
+                        Text("[>] Cola (0)"),
                         id="btn-nav-queue",
                         classes="nav-btn",
                     )
                     yield Button(
-                        Text("[v] Efecto Visual"),
+                        Text("[v] Visualizador"),
                         id="btn-nav-visualizer",
                         classes="nav-btn",
                     )
@@ -495,7 +496,7 @@ class YouTubeMusicTUI(App[None]):
                         Text("[+] Nueva Playlist"),
                         id="btn-new-playlist",
                     )
-                yield Label(Text("PLAYLISTS ([o] Offline)"), classes="sidebar-section-title")
+                yield Label(Text("PLAYLISTS"), classes="sidebar-section-title")
                 yield OptionList(id="playlists-list")
 
             # 2. Panel Central
@@ -520,7 +521,7 @@ class YouTubeMusicTUI(App[None]):
                 with Horizontal(id="view-header"):
                     yield Label(Text("Biblioteca (Todas) (0)"), id="view-title")
                     yield Label(
-                        Text("[Enter] Play | [q] Cola | [a] Guardar | [o] Offline | [e] EQ"),
+                        Text("[Enter] Play  [q] Encolar  [a] Guardar  [d] Quitar"),
                         id="view-hint",
                     )
 
@@ -671,17 +672,26 @@ class YouTubeMusicTUI(App[None]):
         if show_viz:
             self.query_one("#view-title", Label).update(Text("Efecto Visual"))
             hint.update(
-                Text("[f] Forma | [c] Color | [1-4] Tono | [z] Solo Visual | [v] Tabla")
+                Text("[f] Forma  [c] Color  [z] Solo Visual  [v] Volver")
             )
             viz_widget.focus()
         else:
-            hint.update(
-                Text("[Enter] Play | [q] Cola | [a] Guardar | [o] Offline | [e] EQ")
-            )
+            self._update_contextual_hint()
+
+    def _update_contextual_hint(self) -> None:
+        hint = self.query_one("#view-hint", Label)
+        if self.active_view == ViewKind.PLAYLIST:
+            hint.update(Text("[Enter] Play  [o] Offline  [q] Encolar  [d] Quitar"))
+        elif self.active_view == ViewKind.QUEUE:
+            hint.update(Text("[Enter] Saltar  [s] Aleatorio  [l] Bucle  [d] Quitar"))
+        elif self.active_view == ViewKind.SEARCH_RESULTS:
+            hint.update(Text("[Enter] Play + Radio  [q] Encolar  [a] Guardar"))
+        else:
+            hint.update(Text("[Enter] Play  [q] Encolar  [a] Guardar  [d] Quitar"))
 
     def _refresh_queue_badge(self) -> None:
         count = len(self.player.queue)
-        self.query_one("#btn-nav-queue", Button).label = Text(f"[>] Cola Actual ({count})")
+        self.query_one("#btn-nav-queue", Button).label = Text(f"[>] Cola ({count})")
 
     def _refresh_playlists_sidebar(self) -> None:
         olist = self.query_one("#playlists-list", OptionList)
@@ -746,10 +756,10 @@ class YouTubeMusicTUI(App[None]):
         if self.window_mode != WindowLayoutMode.FULL:
             self.window_mode = WindowLayoutMode.FULL
             self._apply_window_layout_classes()
-        self._set_visualizer_visibility(False)
         self.active_view = ViewKind.LIBRARY
         self._previous_non_viz_view = ViewKind.LIBRARY
         self.active_playlist_id = None
+        self._set_visualizer_visibility(False)
         self._set_sidebar_highlight(ViewKind.LIBRARY)
         songs = self.db.get_all_songs(local_filter)
         label = (
@@ -763,13 +773,13 @@ class YouTubeMusicTUI(App[None]):
         if self.window_mode != WindowLayoutMode.FULL:
             self.window_mode = WindowLayoutMode.FULL
             self._apply_window_layout_classes()
-        self._set_visualizer_visibility(False)
         self.active_view = ViewKind.QUEUE
         self._previous_non_viz_view = ViewKind.QUEUE
         self.active_playlist_id = None
+        self._set_visualizer_visibility(False)
         self._set_sidebar_highlight(ViewKind.QUEUE)
         self._refresh_queue_badge()
-        suffix = " :: Radio Automatica" if self._auto_radio_enabled else ""
+        suffix = " :: Radio" if self._auto_radio_enabled else ""
         items = self.player.queue_items
         self._render_tracks_table(
             f"Cola Actual{suffix}",
@@ -783,11 +793,11 @@ class YouTubeMusicTUI(App[None]):
         if self.window_mode != WindowLayoutMode.FULL:
             self.window_mode = WindowLayoutMode.FULL
             self._apply_window_layout_classes()
-        self._set_visualizer_visibility(False)
         self.active_view = ViewKind.PLAYLIST
         self._previous_non_viz_view = ViewKind.PLAYLIST
         self.active_playlist_id = playlist_id
         self.active_playlist_name = nombre
+        self._set_visualizer_visibility(False)
         self._set_sidebar_highlight(ViewKind.PLAYLIST)
 
         pl_meta = self.db.get_playlist(playlist_id)
@@ -1378,10 +1388,10 @@ class YouTubeMusicTUI(App[None]):
             if self.window_mode != WindowLayoutMode.FULL:
                 self.window_mode = WindowLayoutMode.FULL
                 self._apply_window_layout_classes()
-            self._set_visualizer_visibility(False)
             self.active_view = ViewKind.SEARCH_RESULTS
             self._previous_non_viz_view = ViewKind.SEARCH_RESULTS
             self.active_playlist_id = None
+            self._set_visualizer_visibility(False)
             self._set_sidebar_highlight(ViewKind.SEARCH_RESULTS)
             self.last_search_label = label
             self.last_search_tracks = tracks
@@ -1643,14 +1653,14 @@ class YouTubeMusicTUI(App[None]):
 
         txt = Text()
         if muted:
-            txt.append("━" * segments, style="#585b70")
+            txt.append("─" * segments, style="#45475a")
             txt.append(f" {volume:>3}%", style="bold #f38ba8")
         else:
             if filled > 0:
                 txt.append("━" * filled, style="bold #cba6f7")
             if filled < segments:
-                txt.append("━" * (segments - filled), style="#3b3854")
-            txt.append(f" {volume:>3}%")
+                txt.append("─" * (segments - filled), style="#313244")
+            txt.append(f" {volume:>3}%", style="#cdd6f4")
         vol_lbl.update(txt)
 
     def _poll_player_status(self) -> None:

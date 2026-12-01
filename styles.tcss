@@ -1,7 +1,31 @@
+/* =========================================================================
+   FreePlay :: Sistema de Diseño TUI (Obsidian & Lavender)
+   Paleta descansada de alto contraste con contornos suaves y jerarquía limpia
+   ========================================================================= */
+
+$bg-base: #11111b;
+$bg-surface: #181825;
+$bg-elevated: #1e1e2e;
+$bg-hover: #26263a;
+$border-subtle: #313244;
+$border-focus: #cba6f7;
+$accent-lavender: #cba6f7;
+$accent-cyan: #89dceb;
+$accent-green: #a6e3a1;
+$accent-red: #f38ba8;
+$text-primary: #cdd6f4;
+$text-secondary: #a6adc8;
+$text-muted: #6c7086;
+
 Screen {
     layout: vertical;
-    background: $surface;
-    color: $text;
+    background: $bg-base;
+    color: $text-primary;
+    scrollbar-background: $bg-surface;
+    scrollbar-color: $border-subtle;
+    scrollbar-color-hover: $accent-lavender;
+    scrollbar-color-active: $accent-lavender;
+    scrollbar-size: 1 1;
 }
 
 .-hidden {
@@ -21,12 +45,7 @@ Screen.-mode-solo-visual Footer {
     display: none;
 }
 
-Screen.-mode-solo-visual #main-workspace {
-    width: 100%;
-    height: 100%;
-    padding: 0;
-}
-
+Screen.-mode-solo-visual #main-workspace,
 Screen.-mode-solo-visual #center-pane {
     width: 100%;
     height: 100%;
@@ -62,81 +81,108 @@ Screen.-mode-mini-bar #player-bar {
     width: 100%;
     height: 1fr;
     layout: horizontal;
-    padding: 0 1;
+    padding: 1 1 0 1;
 }
 
-/* --- 1. Sidebar Izquierda Simétrica --- */
+/* --- 1. Sidebar Izquierda Limpia (Un solo contorno exterior suave) --- */
 #sidebar {
     width: 28;
     height: 100%;
-    background: $panel;
-    border: round $primary-background;
-    padding: 1 2;
+    background: $bg-surface;
+    border: round $border-subtle;
+    padding: 1 1;
     layout: vertical;
+}
+
+#sidebar:focus-within {
+    border: round $border-focus;
 }
 
 .sidebar-section-title {
     color: $text-muted;
     text-style: bold;
-    margin-bottom: 1;
+    padding: 0 1;
+    margin-bottom: 0;
 }
 
 #nav-fixed {
     height: auto;
+    padding-bottom: 1;
     margin-bottom: 1;
+    border-bottom: solid $border-subtle;
 }
 
 .nav-btn {
     width: 100%;
     min-width: 0;
     height: 2;
-    margin-bottom: 0;
+    margin: 0;
     content-align: left middle;
     background: transparent;
-    color: $text;
+    color: $text-secondary;
     border: none;
     padding: 0 1;
 }
 
 .nav-btn:hover {
-    background: $boost;
+    background: $bg-hover;
+    color: $text-primary;
+}
+
+.nav-btn:focus {
+    background: $bg-hover;
+    color: $text-primary;
+    text-style: bold;
 }
 
 .nav-btn.-active {
-    background: $primary 30%;
-    color: $accent;
+    background: $accent-lavender 18%;
+    color: $accent-lavender;
     text-style: bold;
 }
 
 #btn-new-playlist {
     width: 100%;
     min-width: 0;
-    height: 3;
-    margin: 1 0 0 0;
+    height: 2;
+    margin-top: 1;
     content-align: center middle;
-    background: $primary-darken-1;
-    color: $text;
-    border: round $primary;
+    background: $bg-elevated;
+    color: $accent-lavender;
+    border: none;
     text-style: bold;
 }
 
 #btn-new-playlist:hover {
-    background: $primary;
+    background: $accent-lavender 24%;
+    color: $text-primary;
 }
 
 #playlists-list {
     width: 100%;
     height: 1fr;
+    margin-top: 1;
     background: transparent;
-    border: round $primary-background;
+    border: none;
     padding: 0;
 }
 
-/* --- 2. Panel Central (Búsqueda + Tabla / Visualizador Limpio) --- */
+#playlists-list > .option-list--option {
+    padding: 0 1;
+    color: $text-secondary;
+}
+
+#playlists-list > .option-list--option-highlighted {
+    background: $accent-lavender 22%;
+    color: $text-primary;
+    text-style: bold;
+}
+
+/* --- 2. Panel Central (Buscador + Cabecera + Tabla / Visualizador) --- */
 #center-pane {
     width: 1fr;
     height: 100%;
-    padding: 0 1 0 2;
+    padding: 0 0 0 2;
     layout: vertical;
 }
 
@@ -151,12 +197,16 @@ Screen.-mode-mini-bar #player-bar {
 #search-input {
     width: 1fr;
     height: 3;
-    border: round $primary-background;
+    background: $bg-surface;
+    color: $text-primary;
+    border: round $border-subtle;
+    padding: 0 1;
     margin-right: 1;
 }
 
 #search-input:focus {
-    border: round $accent;
+    border: round $border-focus;
+    background: $bg-elevated;
 }
 
 #mode-selector {
@@ -164,29 +214,31 @@ Screen.-mode-mini-bar #player-bar {
     height: 3;
     layout: horizontal;
     align: right middle;
+    background: $bg-surface;
+    border: round $border-subtle;
+    padding: 0 1;
 }
 
 .mode-btn {
     width: auto;
-    min-width: 11;
-    height: 3;
-    margin-left: 1;
+    min-width: 9;
+    height: 1;
+    margin: 0;
     padding: 0 1;
     content-align: center middle;
-    border: round $primary-background;
-    background: $panel;
+    border: none;
+    background: transparent;
     color: $text-muted;
 }
 
 .mode-btn:hover {
-    background: $boost;
-    color: $text;
+    background: $bg-hover;
+    color: $text-primary;
 }
 
 .mode-btn.-selected {
-    background: $accent-darken-1;
-    border: round $accent;
-    color: $text;
+    background: $accent-lavender;
+    color: $bg-base;
     text-style: bold;
 }
 
@@ -196,12 +248,12 @@ Screen.-mode-mini-bar #player-bar {
     layout: horizontal;
     align: left middle;
     padding: 0 1;
-    margin-bottom: 1;
+    margin-bottom: 0;
 }
 
 #view-title {
     width: 1fr;
-    color: $accent;
+    color: $accent-cyan;
     text-style: bold;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -216,17 +268,50 @@ Screen.-mode-mini-bar #player-bar {
 #tracks-table {
     width: 100%;
     height: 1fr;
-    border: round $primary-background;
+    background: $bg-surface;
+    border: round $border-subtle;
+}
+
+#tracks-table:focus {
+    border: round $border-focus;
+}
+
+#tracks-table > .datatable--header {
+    background: $bg-elevated;
+    color: $accent-cyan;
+    text-style: bold;
+}
+
+#tracks-table > .datatable--even-row {
+    background: $bg-surface;
+}
+
+#tracks-table > .datatable--odd-row {
+    background: #151521;
+}
+
+#tracks-table > .datatable--cursor {
+    background: $accent-lavender 24%;
+    color: $text-primary;
+    text-style: bold;
+}
+
+#tracks-table > .datatable--hover {
+    background: $bg-hover;
 }
 
 /* --- Lienzo Efecto Visual 100% Limpio --- */
 #visualizer-pane {
     width: 100%;
     height: 1fr;
-    border: round $primary-background;
-    background: $surface-darken-1;
+    border: round $border-subtle;
+    background: $bg-base;
     padding: 0;
     layout: vertical;
+}
+
+#visualizer-pane:focus-within {
+    border: round $border-focus;
 }
 
 #audio-visualizer {
@@ -239,8 +324,8 @@ Screen.-mode-mini-bar #player-bar {
 #player-bar {
     width: 100%;
     height: 5;
-    background: $panel-darken-1;
-    border-top: tall $primary;
+    background: $bg-surface;
+    border-top: solid $border-subtle;
     padding: 0 2;
     layout: horizontal;
     align: left middle;
@@ -258,7 +343,7 @@ Screen.-mode-mini-bar #player-bar {
     width: 100%;
     height: 1;
     text-style: bold;
-    color: $text;
+    color: $text-primary;
     overflow: hidden;
     text-overflow: ellipsis;
     text-wrap: nowrap;
@@ -267,7 +352,7 @@ Screen.-mode-mini-bar #player-bar {
 #np-channel {
     width: 100%;
     height: 1;
-    color: $text-muted;
+    color: $text-secondary;
     overflow: hidden;
     text-overflow: ellipsis;
     text-wrap: nowrap;
@@ -296,31 +381,32 @@ Screen.-mode-mini-bar #player-bar {
     margin: 0 1;
     padding: 0 1;
     border: none;
-    background: $surface-lighten-1;
-    color: $text;
+    background: $bg-elevated;
+    color: $text-secondary;
     content-align: center middle;
 }
 
 .ctrl-btn:hover {
-    background: $primary;
-    color: $text;
+    background: $bg-hover;
+    color: $text-primary;
 }
 
 .ctrl-btn.-toggled {
-    background: $accent-darken-1;
-    color: $text;
+    background: $accent-cyan 22%;
+    color: $accent-cyan;
     text-style: bold;
 }
 
 #btn-play-pause {
-    background: $primary;
-    color: $text;
+    background: $accent-lavender;
+    color: $bg-base;
     text-style: bold;
     padding: 0 2;
 }
 
 #btn-play-pause:hover {
-    background: $accent-darken-1;
+    background: #d8bdf9;
+    color: $bg-base;
 }
 
 #progress-row {
@@ -333,7 +419,7 @@ Screen.-mode-mini-bar #player-bar {
 #time-elapsed {
     width: 6;
     content-align: left middle;
-    color: $text-muted;
+    color: $text-secondary;
 }
 
 #track-progress {
@@ -363,18 +449,19 @@ Screen.-mode-mini-bar #player-bar {
     margin-left: 1;
     padding: 0 1;
     border: none;
-    background: $surface-lighten-1;
-    color: $text;
+    background: $bg-elevated;
+    color: $text-secondary;
     content-align: center middle;
 }
 
 .vol-btn:hover {
-    background: $primary;
+    background: $bg-hover;
+    color: $text-primary;
 }
 
 .vol-btn.-muted {
-    background: $error;
-    color: $text;
+    background: $accent-red;
+    color: $bg-base;
     text-style: bold;
 }
 
@@ -383,6 +470,46 @@ Screen.-mode-mini-bar #player-bar {
     height: 1;
     margin-left: 1;
     content-align: center middle;
+    color: $text-primary;
+}
+
+/* =========================================================================
+   Footer y Notificaciones Toast
+   ========================================================================= */
+
+Footer {
+    background: $bg-base;
+    color: $text-muted;
+    border-top: solid $border-subtle;
+}
+
+Footer > .footer--key {
+    background: $bg-elevated;
+    color: $accent-lavender;
+    text-style: bold;
+}
+
+Footer > .footer--description {
+    color: $text-secondary;
+}
+
+Toast {
+    background: $bg-elevated;
+    color: $text-primary;
+    border: round $border-subtle;
+    padding: 0 1;
+}
+
+Toast.-information {
+    border: round $accent-cyan;
+}
+
+Toast.-warning {
+    border: round #f9e2af;
+}
+
+Toast.-error {
+    border: round $accent-red;
 }
 
 /* =========================================================================
@@ -391,14 +518,15 @@ Screen.-mode-mini-bar #player-bar {
 
 ModalScreen {
     align: center middle;
+    background: $bg-base 72%;
 }
 
 .modal-dialog {
     width: 60;
     height: auto;
     max-height: 85%;
-    background: $panel;
-    border: round $primary;
+    background: $bg-elevated;
+    border: round $border-focus;
     padding: 1 2;
     layout: vertical;
 }
@@ -406,8 +534,8 @@ ModalScreen {
 .eq-dialog {
     width: 62;
     height: auto;
-    background: $panel;
-    border: round $primary;
+    background: $bg-elevated;
+    border: round $border-focus;
     padding: 1 2;
     layout: vertical;
 }
@@ -415,8 +543,8 @@ ModalScreen {
 #eq-sliders-canvas {
     width: 100%;
     height: 15;
-    background: $surface-darken-1;
-    border: round $primary-background;
+    background: $bg-base;
+    border: round $border-subtle;
     padding: 0 1;
     margin-bottom: 1;
 }
@@ -436,37 +564,37 @@ ModalScreen {
     margin: 0 1;
     padding: 0 1;
     border: none;
-    background: $surface-lighten-1;
-    color: $text-muted;
+    background: $bg-surface;
+    color: $text-secondary;
 }
 
 .eq-preset-btn:hover {
-    background: $boost;
-    color: $text;
+    background: $bg-hover;
+    color: $text-primary;
 }
 
 .eq-preset-btn.-selected {
-    background: $accent-darken-1;
-    color: $text;
+    background: $accent-lavender;
+    color: $bg-base;
     text-style: bold;
 }
 
 #eq-preset-status {
     width: 1fr;
-    color: $text-muted;
+    color: $text-secondary;
     content-align: left middle;
 }
 
 .modal-title {
     width: 100%;
     text-style: bold;
-    color: $accent;
+    color: $accent-lavender;
     margin-bottom: 1;
 }
 
 .modal-subtitle {
     width: 100%;
-    color: $text-muted;
+    color: $text-secondary;
     margin-bottom: 1;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -477,7 +605,12 @@ ModalScreen {
     width: 100%;
     height: 10;
     margin-bottom: 1;
-    border: round $primary-background;
+    background: $bg-surface;
+    border: round $border-subtle;
+}
+
+#save-playlist-options:focus {
+    border: round $border-focus;
 }
 
 .modal-actions {
@@ -490,4 +623,18 @@ ModalScreen {
 
 .modal-actions Button {
     margin-left: 1;
+    border: none;
+    background: $bg-surface;
+    color: $text-secondary;
+}
+
+.modal-actions Button:hover {
+    background: $bg-hover;
+    color: $text-primary;
+}
+
+.modal-actions Button.-primary {
+    background: $accent-lavender;
+    color: $bg-base;
+    text-style: bold;
 }
