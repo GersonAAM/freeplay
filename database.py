@@ -25,6 +25,7 @@ class Track:
     id: int | None = None
     agregado_en: str | None = None
     ruta_local: str | None = None
+    letra_lrc: str | None = None
 
     @property
     def duracion_formateada(self) -> str:
@@ -97,6 +98,7 @@ class MusicDatabase:
                     url_permanente TEXT NOT NULL
                         CHECK (url_permanente NOT LIKE '%googlevideo.com%'),
                     ruta_local TEXT DEFAULT NULL,
+                    letra_lrc TEXT DEFAULT NULL,
                     agregado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
 
@@ -130,6 +132,10 @@ class MusicDatabase:
                 conn.execute(
                     "ALTER TABLE canciones ADD COLUMN ruta_local TEXT DEFAULT NULL;"
                 )
+            if "letra_lrc" not in song_cols:
+                conn.execute(
+                    "ALTER TABLE canciones ADD COLUMN letra_lrc TEXT DEFAULT NULL;"
+                )
 
             pl_cols = {
                 r["name"]
@@ -162,20 +168,21 @@ class MusicDatabase:
             url_permanente=row["url_permanente"],
             agregado_en=row["agregado_en"],
             ruta_local=row["ruta_local"] if "ruta_local" in keys else None,
+            letra_lrc=row["letra_lrc"] if "letra_lrc" in keys else None,
         )
 
     # --- CRUD Canciones ---
 
     def upsert_song(self, track: Track) -> Track:
-        """Inserta o actualiza una canción preservando su ruta_local si ya fue descargada."""
+        """Inserta o actualiza una canción preservando ruta_local y letra_lrc."""
         self._validate_permanent_url(track.url_permanente)
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO canciones (
-                    youtube_id, titulo, canal, duracion, url_permanente, ruta_local
+                    youtube_id, titulo, canal, duracion, url_permanente, ruta_local, letra_lrc
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(youtube_id) DO UPDATE SET
                     titulo = excluded.titulo,
                     canal = excluded.canal,
@@ -184,7 +191,8 @@ class MusicDatabase:
                         ELSE canciones.duracion
                     END,
                     url_permanente = excluded.url_permanente,
-                    ruta_local = COALESCE(excluded.ruta_local, canciones.ruta_local);
+                    ruta_local = COALESCE(excluded.ruta_local, canciones.ruta_local),
+                    letra_lrc = COALESCE(excluded.letra_lrc, canciones.letra_lrc);
                 """,
                 (
                     track.youtube_id,
@@ -193,6 +201,7 @@ class MusicDatabase:
                     max(0, int(track.duracion or 0)),
                     track.url_permanente,
                     track.ruta_local,
+                    track.letra_lrc,
                 ),
             )
             row = conn.execute(
@@ -208,6 +217,32 @@ class MusicDatabase:
                 (youtube_id,),
             ).fetchone()
         return self._row_to_track(row) if row is not None else None
+
+    def get_song_lyrics(self, youtube_id: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT letra_lrc FROM canciones WHERE youtube_id = ?;",
+                (youtube_id,),
+            ).fetchone()
+        if row is not None and row["letra_lrc"]:
+            return str(row["letra_lrc"])
+        return None
+
+    def save_song_lyrics_if_exists(self, youtube_id: str, raw_lrc: str) -> None:
+        if not raw_lrc.strip():
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE canciones SET letra_lrc = ? WHERE youtube_id = ?;",
+                (raw_lrc, youtube_id),
+            )
+
+    def clear_song_lyrics(self, youtube_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE canciones SET letra_lrc = NULL WHERE youtube_id = ?;",
+                (youtube_id,),
+            )
 
     def set_song_local_path(self, youtube_id: str, ruta_local: str | None) -> None:
         with self._connect() as conn:

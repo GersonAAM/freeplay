@@ -346,6 +346,10 @@ class AudioPlayer:
         self._muted: bool = False
         self._eq_gains: list[int] = [0, 0, 0, 0, 0]
         self._eq_preset_name: str = "Plano"
+        self._clock_pos: float = 0.0
+        self._clock_mono: float = time.monotonic()
+        self._clock_dur: float = 0.0
+        self._clock_playing: bool = False
         self._backend.set_volume(self._volume)
 
     def _handle_eof(self) -> None:
@@ -581,6 +585,10 @@ class AudioPlayer:
             self._unshuffled_context.clear()
             self._current_index = -1
             self._current_track = None
+            self._clock_pos = 0.0
+            self._clock_dur = 0.0
+            self._clock_playing = False
+            self._clock_mono = time.monotonic()
         self._backend.stop()
 
     def remove_from_queue(self, index: int) -> tuple[bool, Track | None]:
@@ -659,7 +667,7 @@ class AudioPlayer:
 
     def step_previous(self) -> Track | None:
         if self._current_track is not None and self._backend.get_time_pos() > 4.0:
-            self._backend.seek_absolute(0.0)
+            self.seek_to_seconds(0.0)
             return None
 
         with self._lock:
@@ -692,6 +700,8 @@ class AudioPlayer:
 
             self._current_index = 0
             self._current_track = self._queue_items[0].track
+            self._clock_pos = 0.0
+            self._clock_mono = time.monotonic()
             self._backend.seek_absolute(0.0)
             return None
 
@@ -707,6 +717,10 @@ class AudioPlayer:
         with self._lock:
             self._current_track = track
             self._record_history_unlocked(track)
+            self._clock_pos = 0.0
+            self._clock_dur = float(track.duracion or 0)
+            self._clock_playing = True
+            self._clock_mono = time.monotonic()
         self._backend.play_url(str(local_file), {})
         return True
 
@@ -716,19 +730,36 @@ class AudioPlayer:
                 track.duracion = resolved.duration
             self._current_track = track
             self._record_history_unlocked(track)
+            self._clock_pos = 0.0
+            self._clock_dur = float(track.duracion or resolved.duration or 0)
+            self._clock_playing = True
+            self._clock_mono = time.monotonic()
         self._backend.play_url(resolved.stream_url, resolved.http_headers)
 
     def toggle_pause(self) -> bool:
         paused = not self._backend.get_pause()
         self._backend.set_pause(paused)
+        now = time.monotonic()
+        with self._lock:
+            if self._clock_playing:
+                self._clock_pos += max(0.0, now - self._clock_mono)
+            self._clock_playing = not paused and self._current_track is not None
+            self._clock_mono = now
         return paused
+
+    def seek_to_seconds(self, seconds: float) -> None:
+        target = max(0.0, float(seconds))
+        self._backend.seek_absolute(target)
+        with self._lock:
+            self._clock_pos = target
+            self._clock_mono = time.monotonic()
 
     def seek_ratio(self, ratio: float) -> None:
         dur = self._backend.get_duration()
         if dur <= 0 and self._current_track:
             dur = float(self._current_track.duracion)
         if dur > 0:
-            self._backend.seek_absolute(max(0.0, min(1.0, ratio)) * dur)
+            self.seek_to_seconds(max(0.0, min(1.0, ratio)) * dur)
 
     def change_volume(self, delta: int) -> int:
         with self._lock:
@@ -855,6 +886,22 @@ class AudioPlayer:
             return (False, 0.0)
         return (True, vol / 100.0)
 
+    def get_smooth_playback_state(self) -> tuple[Track | None, float, float, bool]:
+        """Retorna (track, time_pos_interpolado, duracion, is_playing) sin llamadas IPC."""
+        with self._lock:
+            track = self._current_track
+            pos = self._clock_pos
+            dur = self._clock_dur
+            playing = self._clock_playing
+            stamp = self._clock_mono
+        if track is None:
+            return (None, 0.0, 0.0, False)
+        if playing:
+            pos += max(0.0, time.monotonic() - stamp)
+            if dur > 0:
+                pos = min(dur, pos)
+        return (track, max(0.0, pos), dur, playing)
+
     def get_status(self) -> PlayerStatus:
         with self._lock:
             track = self._current_track
@@ -868,12 +915,19 @@ class AudioPlayer:
         time_pos = self._backend.get_time_pos() if not idle else 0.0
         mpv_dur = self._backend.get_duration() if not idle else 0.0
         duration = mpv_dur if mpv_dur > 0 else float(track.duracion if track else 0)
+        is_playing = track is not None and not idle and not paused
         ratio = (time_pos / duration) if duration > 0 else 0.0
         ratio = max(0.0, min(1.0, ratio))
 
+        with self._lock:
+            self._clock_pos = time_pos
+            self._clock_dur = duration
+            self._clock_playing = is_playing
+            self._clock_mono = time.monotonic()
+
         return PlayerStatus(
             current_track=track,
-            is_playing=(track is not None and not idle and not paused),
+            is_playing=is_playing,
             is_paused=paused,
             time_pos=time_pos,
             duration=duration,

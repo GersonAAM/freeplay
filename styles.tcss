@@ -1,6 +1,6 @@
 /* =========================================================================
-   FreePlay :: Sistema de Diseño TUI (Obsidian & Lavender)
-   Paleta descansada de alto contraste con contornos suaves y jerarquía limpia
+   FreePlay :: Sistema de Diseño TUI Responsivo (Obsidian & Lavender)
+   Adaptable desde ventanas flotantes pequeñas hasta pantalla completa
    ========================================================================= */
 
 $bg-base: #11111b;
@@ -40,6 +40,7 @@ Screen.-mode-solo-visual #sidebar,
 Screen.-mode-solo-visual #search-bar,
 Screen.-mode-solo-visual #view-header,
 Screen.-mode-solo-visual #tracks-table,
+Screen.-mode-solo-visual #lyrics-pane,
 Screen.-mode-solo-visual #player-bar,
 Screen.-mode-solo-visual Footer {
     display: none;
@@ -74,7 +75,130 @@ Screen.-mode-mini-bar #player-bar {
 }
 
 /* =========================================================================
-   Contenedor Principal (Sidebar fija 28 + Panel Central flexible)
+   Breakpoints Responsivos Automáticos (on_resize)
+   ========================================================================= */
+
+Screen.-compact-h #main-workspace {
+    padding: 0 1;
+}
+
+Screen.-compact-h .sidebar-section-title {
+    display: none;
+}
+
+Screen.-compact-h #nav-fixed {
+    padding-bottom: 0;
+    margin-bottom: 0;
+}
+
+Screen.-compact-h #btn-new-playlist {
+    margin-top: 0;
+}
+
+Screen.-compact-h #playlists-list {
+    margin-top: 0;
+}
+
+Screen.-compact-h #search-bar {
+    margin-bottom: 0;
+}
+
+Screen.-compact-h #player-bar {
+    height: 3;
+}
+
+Screen.-compact-h #transport-buttons {
+    margin-bottom: 0;
+}
+
+Screen.-compact-w #sidebar {
+    width: 22;
+}
+
+Screen.-compact-w #center-pane {
+    padding: 0 0 0 1;
+}
+
+Screen.-compact-w #view-hint {
+    display: none;
+}
+
+Screen.-compact-w #player-bar {
+    padding: 0 1;
+}
+
+Screen.-compact-w #transport-box {
+    width: 3fr;
+    padding: 0;
+}
+
+Screen.-compact-w .ctrl-btn {
+    padding: 0;
+    margin-right: 1;
+}
+
+Screen.-compact-w #btn-loop {
+    margin-right: 0;
+}
+
+Screen.-compact-w #btn-play-pause {
+    padding: 0 1;
+}
+
+Screen.-compact-w .vol-btn {
+    padding: 0;
+    margin-right: 1;
+}
+
+Screen.-compact-w #btn-mute {
+    margin-right: 0;
+}
+
+Screen.-narrow-w #sidebar {
+    width: 19;
+}
+
+Screen.-narrow-w #btn-shuffle,
+Screen.-narrow-w #btn-loop {
+    display: none;
+}
+
+Screen.-narrow-w .mode-btn {
+    min-width: 5;
+    padding: 0 1;
+}
+
+Screen.-narrow-w #now-playing-box {
+    min-width: 12;
+    padding-right: 1;
+}
+
+Screen.-narrow-w #transport-box {
+    min-width: 23;
+    padding: 0;
+}
+
+Screen.-narrow-w #btn-next {
+    margin-right: 0;
+}
+
+Screen.-narrow-w #volume-box {
+    width: auto;
+    min-width: 14;
+    padding-left: 1;
+}
+
+Screen.-narrow-w .vol-btn {
+    padding: 0;
+    margin-right: 0;
+}
+
+Screen.-narrow-w #vol-label {
+    margin-right: 0;
+}
+
+/* =========================================================================
+   Contenedor Principal (Sidebar compacta + Panel Central flexible)
    ========================================================================= */
 
 #main-workspace {
@@ -84,13 +208,13 @@ Screen.-mode-mini-bar #player-bar {
     padding: 1 1 0 1;
 }
 
-/* --- 1. Sidebar Izquierda Limpia (Un solo contorno exterior suave) --- */
+/* --- 1. Sidebar Izquierda (1 fila por botón para ver siempre Playlists) --- */
 #sidebar {
-    width: 28;
+    width: 26;
     height: 100%;
     background: $bg-surface;
     border: round $border-subtle;
-    padding: 1 1;
+    padding: 0 1;
     layout: vertical;
 }
 
@@ -102,6 +226,7 @@ Screen.-mode-mini-bar #player-bar {
     color: $text-muted;
     text-style: bold;
     padding: 0 1;
+    margin-top: 0;
     margin-bottom: 0;
 }
 
@@ -115,8 +240,9 @@ Screen.-mode-mini-bar #player-bar {
 .nav-btn {
     width: 100%;
     min-width: 0;
-    height: 2;
+    height: 1;
     margin: 0;
+    text-align: left;
     content-align: left middle;
     background: transparent;
     color: $text-secondary;
@@ -136,7 +262,7 @@ Screen.-mode-mini-bar #player-bar {
 }
 
 .nav-btn.-active {
-    background: $accent-lavender 18%;
+    background: $accent-lavender 20%;
     color: $accent-lavender;
     text-style: bold;
 }
@@ -144,12 +270,14 @@ Screen.-mode-mini-bar #player-bar {
 #btn-new-playlist {
     width: 100%;
     min-width: 0;
-    height: 2;
+    height: 1;
     margin-top: 1;
-    content-align: center middle;
+    text-align: left;
+    content-align: left middle;
     background: $bg-elevated;
     color: $accent-lavender;
     border: none;
+    padding: 0 1;
     text-style: bold;
 }
 
@@ -161,7 +289,8 @@ Screen.-mode-mini-bar #player-bar {
 #playlists-list {
     width: 100%;
     height: 1fr;
-    margin-top: 1;
+    min-height: 4;
+    margin-top: 0;
     background: transparent;
     border: none;
     padding: 0;
@@ -178,7 +307,7 @@ Screen.-mode-mini-bar #player-bar {
     text-style: bold;
 }
 
-/* --- 2. Panel Central (Buscador + Cabecera + Tabla / Visualizador) --- */
+/* --- 2. Panel Central (Buscador + Cabecera + Tabla / Letra / Visualizador) --- */
 #center-pane {
     width: 1fr;
     height: 100%;
@@ -300,6 +429,26 @@ Screen.-mode-mini-bar #player-bar {
     background: $bg-hover;
 }
 
+/* --- Pestaña de Letra Sincronizada ([k] Letra) --- */
+#lyrics-pane {
+    width: 100%;
+    height: 1fr;
+    border: round $border-subtle;
+    background: $bg-surface;
+    padding: 1 2;
+    layout: vertical;
+}
+
+#lyrics-pane:focus-within {
+    border: round $border-focus;
+}
+
+#lyrics-view {
+    width: 100%;
+    height: 1fr;
+    padding: 0;
+}
+
 /* --- Lienzo Efecto Visual 100% Limpio --- */
 #visualizer-pane {
     width: 100%;
@@ -320,10 +469,10 @@ Screen.-mode-mini-bar #player-bar {
     padding: 0;
 }
 
-/* --- 3. Barra Inferior de Reproducción Simétrica (1fr | 2fr | 1fr) --- */
+/* --- 3. Barra Inferior de Reproducción Responsiva (1fr | 2fr | 1fr) --- */
 #player-bar {
     width: 100%;
-    height: 5;
+    height: 4;
     background: $bg-surface;
     border-top: solid $border-subtle;
     padding: 0 2;
@@ -333,10 +482,11 @@ Screen.-mode-mini-bar #player-bar {
 
 #now-playing-box {
     width: 1fr;
+    min-width: 14;
     height: 100%;
     layout: vertical;
     align: left middle;
-    padding-right: 2;
+    padding-right: 1;
 }
 
 #np-title {
@@ -360,10 +510,11 @@ Screen.-mode-mini-bar #player-bar {
 
 #transport-box {
     width: 2fr;
+    min-width: 24;
     height: 100%;
     layout: vertical;
     align: center middle;
-    padding: 0 2;
+    padding: 0 1;
 }
 
 #transport-buttons {
@@ -378,7 +529,8 @@ Screen.-mode-mini-bar #player-bar {
     width: auto;
     min-width: 0;
     height: 1;
-    margin: 0 1;
+    margin: 0;
+    margin-right: 1;
     padding: 0 1;
     border: none;
     background: $bg-elevated;
@@ -417,7 +569,7 @@ Screen.-mode-mini-bar #player-bar {
 }
 
 #time-elapsed {
-    width: 6;
+    width: 5;
     content-align: left middle;
     color: $text-secondary;
 }
@@ -429,29 +581,35 @@ Screen.-mode-mini-bar #player-bar {
 }
 
 #time-total {
-    width: 6;
+    width: 5;
     content-align: right middle;
     color: $text-muted;
 }
 
 #volume-box {
-    width: 1fr;
+    width: auto;
+    min-width: 14;
     height: 100%;
     layout: horizontal;
     align: right middle;
-    padding-left: 2;
+    padding-left: 1;
 }
 
 .vol-btn {
     width: auto;
     min-width: 0;
     height: 1;
-    margin-left: 1;
+    margin-left: 0;
+    margin-right: 1;
     padding: 0 1;
     border: none;
     background: $bg-elevated;
     color: $text-secondary;
     content-align: center middle;
+}
+
+#btn-mute {
+    margin-right: 0;
 }
 
 .vol-btn:hover {
@@ -466,9 +624,10 @@ Screen.-mode-mini-bar #player-bar {
 }
 
 #vol-label {
-    width: 12;
+    width: auto;
+    min-width: 4;
     height: 1;
-    margin-left: 1;
+    margin-right: 1;
     content-align: center middle;
     color: $text-primary;
 }

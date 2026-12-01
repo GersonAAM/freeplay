@@ -12,8 +12,17 @@ from typing import Callable
 
 import numpy as np
 from rich.text import Text
+from textual.binding import Binding
 from textual.timer import Timer
 from textual.widgets import Static
+
+from database import Track
+from lyrics_service import (
+    LyricsDocument,
+    compute_karaoke_frame_key,
+    find_active_line_index,
+    render_karaoke_view,
+)
 
 SAMPLE_RATE = 44100
 FFT_WINDOW_SIZE = 2048
@@ -40,6 +49,7 @@ _CIRCLE_STEPS = 720
 class ShapeMode(StrEnum):
     BARS = "Barras Simetricas"
     CIRCLE = "Circulo de Onda"
+    KARAOKE = "Karaoke"
 
 
 class ColorMode(StrEnum):
@@ -353,17 +363,28 @@ class AudioCaptureEngine:
 
 
 class AudioVisualizerWidget(Static):
-    """Lienzo limpio de audio en tiempo real (~30 FPS) sin texto ni contadores."""
+    """Lienzo limpio de audio en tiempo real (~30 FPS) con Barras, Círculo Braille y Karaoke."""
 
     can_focus = True
+
+    BINDINGS = [
+        Binding("up", "karaoke_prev_verse", "Verso anterior", show=False),
+        Binding("down", "karaoke_next_verse", "Verso siguiente", show=False),
+    ]
 
     def __init__(
         self,
         engine: AudioCaptureEngine,
+        playback_state_fn: Callable[[], tuple[Track | None, float, float, bool]] | None = None,
+        lyrics_state_fn: Callable[[], tuple[LyricsDocument | None, bool]] | None = None,
+        on_seek_seconds: Callable[[float], None] | None = None,
         id: str | None = None,
     ) -> None:
         super().__init__(id=id, markup=False)
         self.engine = engine
+        self._playback_state_fn = playback_state_fn
+        self._lyrics_state_fn = lyrics_state_fn
+        self._on_seek_seconds = on_seek_seconds
 
         self.shape_mode: ShapeMode = ShapeMode.BARS
         self.color_mode: ColorMode = ColorMode.FRECUENCIAS
@@ -392,38 +413,85 @@ class AudioVisualizerWidget(Static):
 
         self._timer: Timer | None = None
         self._active: bool = False
+        self._last_karaoke_key: tuple[object, ...] | None = None
 
     def on_mount(self) -> None:
         self._timer = self.set_interval(1.0 / 30.0, self._tick_frame, pause=True)
 
+    def on_resize(self) -> None:
+        self._last_karaoke_key = None
+        if self._active:
+            self._tick_frame()
+
+    def _sync_capture_engine(self) -> None:
+        if self._active and self.shape_mode != ShapeMode.KARAOKE:
+            self.engine.start()
+        else:
+            self.engine.stop()
+
     def set_active(self, active: bool) -> None:
         if self._active == active:
+            self._sync_capture_engine()
             return
         self._active = active
+        self._last_karaoke_key = None
+        self._sync_capture_engine()
         if active:
-            self.engine.start()
             if self._timer is not None:
                 self._timer.resume()
+            self._tick_frame()
         else:
             if self._timer is not None:
                 self._timer.pause()
-            self.engine.stop()
+
+    def set_shape_mode(self, mode: ShapeMode) -> None:
+        self.shape_mode = mode
+        self._last_karaoke_key = None
+        self._sync_capture_engine()
+        if self._active:
+            self._tick_frame()
 
     def cycle_shape(self) -> ShapeMode:
-        self.shape_mode = (
-            ShapeMode.CIRCLE if self.shape_mode == ShapeMode.BARS else ShapeMode.BARS
-        )
+        order = [ShapeMode.BARS, ShapeMode.CIRCLE, ShapeMode.KARAOKE]
+        nxt = (order.index(self.shape_mode) + 1) % len(order)
+        self.set_shape_mode(order[nxt])
         return self.shape_mode
+
+    def _jump_karaoke_verse(self, delta: int) -> None:
+        if (
+            self.shape_mode != ShapeMode.KARAOKE
+            or self._on_seek_seconds is None
+            or self._playback_state_fn is None
+            or self._lyrics_state_fn is None
+        ):
+            return
+        track, time_pos, _, _ = self._playback_state_fn()
+        doc, loading = self._lyrics_state_fn()
+        if track is None or loading or doc is None or not doc.lines:
+            return
+        cur_idx = find_active_line_index(doc, time_pos)
+        target_idx = max(0, min(len(doc.lines) - 1, cur_idx + delta))
+        self._on_seek_seconds(doc.lines[target_idx].start_sec)
+        self._last_karaoke_key = None
+        self._tick_frame()
+
+    def action_karaoke_prev_verse(self) -> None:
+        self._jump_karaoke_verse(-1)
+
+    def action_karaoke_next_verse(self) -> None:
+        self._jump_karaoke_verse(1)
 
     def cycle_color(self) -> ColorMode:
         order = [ColorMode.FRECUENCIAS, ColorMode.RGB, ColorMode.SOLIDO]
         nxt = (order.index(self.color_mode) + 1) % len(order)
         self.color_mode = order[nxt]
+        self._last_karaoke_key = None
         return self.color_mode
 
     def select_solid_preset(self, preset: SolidColorPreset) -> None:
         self.solid_preset = preset
         self.color_mode = ColorMode.SOLIDO
+        self._last_karaoke_key = None
 
     def _step_physics(self, snap: SpectrumSnapshot) -> None:
         target = snap.bands
@@ -484,9 +552,39 @@ class AudioVisualizerWidget(Static):
         if w < 6 or h < 3:
             return
 
+        now_t = time.monotonic()
+        if self.shape_mode == ShapeMode.KARAOKE:
+            track, time_pos = None, 0.0
+            if self._playback_state_fn is not None:
+                track, time_pos, _, _ = self._playback_state_fn()
+            doc, loading = (None, False)
+            if self._lyrics_state_fn is not None:
+                doc, loading = self._lyrics_state_fn()
+            solid_hex = SOLID_PALETTE_HEX[self.solid_preset]
+            if self.color_mode != ColorMode.RGB:
+                k_key = compute_karaoke_frame_key(
+                    w, h, track, doc, loading, time_pos, self.color_mode.value, solid_hex, False
+                )
+                if k_key == self._last_karaoke_key:
+                    return
+                self._last_karaoke_key = k_key
+            canvas = render_karaoke_view(
+                width=w,
+                height=h,
+                track=track,
+                doc=doc,
+                loading=loading,
+                time_pos=time_pos,
+                color_mode_name=self.color_mode.value,
+                solid_hex=solid_hex,
+                now_t=now_t,
+                show_header=False,
+            )
+            self.update(canvas)
+            return
+
         snap = self.engine.get_snapshot()
         self._step_physics(snap)
-        now_t = time.monotonic()
 
         if self.shape_mode == ShapeMode.BARS:
             canvas = self._render_symmetric_bars(w, h, snap, now_t)

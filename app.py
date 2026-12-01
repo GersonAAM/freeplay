@@ -24,6 +24,14 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 
 from database import MusicDatabase, Playlist, Track, format_seconds
+from lyrics_service import (
+    LyricsDocument,
+    LyricsService,
+    LyricsViewWidget,
+    is_verified_lyrics_payload,
+    max_lrc_timestamp,
+    parse_lyrics_payload,
+)
 from player import (
     EQ_BAND_LABELS,
     EQ_MAX_DB,
@@ -36,6 +44,7 @@ from visualizer import (
     AudioCaptureEngine,
     AudioVisualizerWidget,
     ColorMode,
+    ShapeMode,
     SolidColorPreset,
 )
 from youtube_service import ResolvedStream, YouTubeService, is_youtube_url
@@ -51,6 +60,7 @@ class ViewKind(StrEnum):
     QUEUE = "queue"
     PLAYLIST = "playlist"
     SEARCH_RESULTS = "search"
+    LYRICS = "lyrics"
     VISUALIZER = "visualizer"
 
 
@@ -400,6 +410,8 @@ class YouTubeMusicTUI(App[None]):
     TITLE = "FreePlay"
 
     BINDINGS = [
+        Binding("k", "toggle_lyrics", "Letra", show=True),
+        Binding("r", "refresh_lyrics", "Re-sincronizar", show=False),
         Binding("v", "toggle_visualizer", "Visualizador", show=True),
         Binding("f", "cycle_viz_shape", "Forma", show=True),
         Binding("c", "cycle_viz_color", "Color", show=True),
@@ -438,6 +450,7 @@ class YouTubeMusicTUI(App[None]):
         self._start_mode = start_mode
         self.db = MusicDatabase()
         self.yt = YouTubeService()
+        self.lyrics_service = LyricsService()
         self.player = AudioPlayer(on_track_finished=self._on_mpv_eof)
         self.audio_engine = AudioCaptureEngine(
             audio_state_fn=self.player.get_audio_activity,
@@ -466,6 +479,17 @@ class YouTubeMusicTUI(App[None]):
         self._preloaded_target_id: str | None = None
         self._consecutive_errors: int = 0
 
+        self._lyrics_token: int = 0
+        self._current_lyrics: LyricsDocument | None = None
+        self._lyrics_loading: bool = False
+
+        # Estado responsivo y caché de polling
+        self._width_tier: str = "full"
+        self._col_keys: list[object] = []
+        self._last_elapsed_txt: str = "00:00"
+        self._last_total_txt: str = "00:00"
+        self._last_paused_state: bool | None = None
+
     def compose(self) -> ComposeResult:
         with Horizontal(id="main-workspace"):
             # 1. Sidebar Izquierda Simétrica
@@ -480,6 +504,11 @@ class YouTubeMusicTUI(App[None]):
                     yield Button(
                         Text("[>] Cola (0)"),
                         id="btn-nav-queue",
+                        classes="nav-btn",
+                    )
+                    yield Button(
+                        Text("[k] Letra"),
+                        id="btn-nav-lyrics",
                         classes="nav-btn",
                     )
                     yield Button(
@@ -527,10 +556,22 @@ class YouTubeMusicTUI(App[None]):
 
                 yield DataTable(id="tracks-table", cursor_type="row", zebra_stripes=True)
 
-                # Lienzo del visualizador 100% limpio (sin barras de texto ni contadores)
+                # Pestaña de letra sincronizada (Spotify párrafo + Apple Music palabra por palabra)
+                with Vertical(id="lyrics-pane", classes="-hidden"):
+                    yield LyricsViewWidget(
+                        playback_state_fn=self.player.get_smooth_playback_state,
+                        lyrics_state_fn=self._get_lyrics_state,
+                        on_seek_seconds=self.player.seek_to_seconds,
+                        id="lyrics-view",
+                    )
+
+                # Lienzo del visualizador 100% limpio (Barras, Círculo Braille y Karaoke)
                 with Vertical(id="visualizer-pane", classes="-hidden"):
                     yield AudioVisualizerWidget(
                         engine=self.audio_engine,
+                        playback_state_fn=self.player.get_smooth_playback_state,
+                        lyrics_state_fn=self._get_lyrics_state,
+                        on_seek_seconds=self.player.seek_to_seconds,
                         id="audio-visualizer",
                     )
 
@@ -562,7 +603,8 @@ class YouTubeMusicTUI(App[None]):
 
     def on_mount(self) -> None:
         table = self.query_one("#tracks-table", DataTable)
-        table.add_columns("#", "Titulo", "Canal", "Duracion")
+        self._col_keys = list(table.add_columns("#", "Titulo", "Canal", "Duracion"))
+        self._apply_responsive_layout(self.size.width, self.size.height)
         self._refresh_playlists_sidebar()
         self._load_library_view()
         self._update_volume_ui(75, False)
@@ -571,6 +613,8 @@ class YouTubeMusicTUI(App[None]):
 
         if self._start_mode == "visualizer":
             self.action_toggle_visualizer()
+        elif self._start_mode == "karaoke":
+            self.action_toggle_lyrics()
         elif self._start_mode == "solo-visual":
             self.action_toggle_solo_visual()
         elif self._start_mode == "mini":
@@ -579,6 +623,84 @@ class YouTubeMusicTUI(App[None]):
         if self._initial_query:
             self.query_one("#search-input", Input).value = self._initial_query
             self._search_youtube_worker(self._initial_query)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._apply_responsive_layout(event.size.width, event.size.height)
+
+    def _apply_responsive_layout(self, width: int, height: int) -> None:
+        scr = self.screen
+        scr.set_class(width < 98, "-compact-w")
+        scr.set_class(width < 78, "-narrow-w")
+        scr.set_class(height < 24, "-compact-h")
+
+        new_tier = "narrow" if width < 78 else ("compact" if width < 98 else "full")
+        if new_tier != self._width_tier:
+            self._width_tier = new_tier
+            self._sync_responsive_labels()
+        self._resize_table_columns(width)
+
+    def _sync_responsive_labels(self) -> None:
+        tier = self._width_tier
+        if tier == "narrow":
+            self.query_one("#btn-nav-library", Button).label = Text("[*] Biblio")
+            self.query_one("#btn-nav-lyrics", Button).label = Text("[k] Letra")
+            self.query_one("#btn-nav-visualizer", Button).label = Text("[v] Visual")
+            self.query_one("#btn-nav-eq", Button).label = Text("[=] EQ")
+            self.query_one("#btn-new-playlist", Button).label = Text("[+] Playlist")
+            self.query_one("#btn-mode-local", Button).label = Text("[Loc]")
+            self.query_one("#btn-mode-youtube", Button).label = Text("[YT]")
+        elif tier == "compact":
+            self.query_one("#btn-nav-library", Button).label = Text("[*] Biblioteca")
+            self.query_one("#btn-nav-lyrics", Button).label = Text("[k] Letra")
+            self.query_one("#btn-nav-visualizer", Button).label = Text("[v] Visual")
+            self.query_one("#btn-nav-eq", Button).label = Text("[=] EQ")
+            self.query_one("#btn-new-playlist", Button).label = Text("[+] Playlist")
+            self.query_one("#btn-mode-local", Button).label = Text("[Local]")
+            self.query_one("#btn-mode-youtube", Button).label = Text("[YouTube]")
+        else:
+            self.query_one("#btn-nav-library", Button).label = Text("[*] Biblioteca")
+            self.query_one("#btn-nav-lyrics", Button).label = Text("[k] Letra")
+            self.query_one("#btn-nav-visualizer", Button).label = Text("[v] Visualizador")
+            self.query_one("#btn-nav-eq", Button).label = Text("[=] Ecualizador")
+            self.query_one("#btn-new-playlist", Button).label = Text("[+] Nueva Playlist")
+            self.query_one("#btn-mode-local", Button).label = Text("[Local]")
+            self.query_one("#btn-mode-youtube", Button).label = Text("[YouTube]")
+
+        self._refresh_queue_badge()
+        self._update_shuffle_loop_labels()
+        st = self.player.get_status()
+        self._update_volume_ui(st.volume, st.muted)
+
+    def _update_shuffle_loop_labels(self) -> None:
+        shuf_btn = self.query_one("#btn-shuffle", Button)
+        loop_btn = self.query_one("#btn-loop", Button)
+        enabled = self.player.shuffle_enabled
+        mode = self.player.loop_mode
+        if self._width_tier == "compact":
+            shuf_btn.label = Text("[Shuf:On]" if enabled else "[Shuf]")
+            loop_btn.label = Text(f"[Loop:{mode.value}]")
+        else:
+            shuf_btn.label = Text("[Shuffle: On]" if enabled else "[Shuffle]")
+            loop_btn.label = Text(f"[Loop: {mode.value}]")
+
+    def _resize_table_columns(self, term_width: int) -> None:
+        if len(self._col_keys) != 4:
+            return
+        table = self.query_one("#tracks-table", DataTable)
+        sidebar_w = 19 if term_width < 78 else (22 if term_width < 98 else 26)
+        avail = max(32, term_width - sidebar_w - 10)
+        num_w = 4
+        dur_w = 7
+        rem = max(18, avail - num_w - dur_w - 6)
+        title_w = max(10, int(rem * 0.60))
+        chan_w = max(8, rem - title_w)
+        widths = (num_w, title_w, chan_w, dur_w)
+        for key, col_w in zip(self._col_keys, widths):
+            col = table.columns.get(key)
+            if col is not None:
+                col.auto_width = False
+                col.width = col_w
+        table.refresh()
 
     def on_unmount(self) -> None:
         self.audio_engine.stop()
@@ -598,7 +720,7 @@ class YouTubeMusicTUI(App[None]):
         )
 
     def action_toggle_solo_visual(self) -> None:
-        """[z] Alterna el modo Solo Visual (100% lienzo de audio sin paneles ni barras)."""
+        """[z] Alterna el modo Solo Visual (100% lienzo de audio o solo letra Karaoke)."""
         viz_widget = self.query_one("#audio-visualizer", AudioVisualizerWidget)
         if self.window_mode == WindowLayoutMode.SOLO_VISUAL:
             self.window_mode = WindowLayoutMode.FULL
@@ -606,7 +728,9 @@ class YouTubeMusicTUI(App[None]):
             if self._view_before_minimal == ViewKind.VISUALIZER:
                 self.active_view = ViewKind.VISUALIZER
                 self._set_sidebar_highlight(ViewKind.VISUALIZER)
-                self._set_visualizer_visibility(True)
+                self._set_center_panel_mode(ViewKind.VISUALIZER)
+            elif self._view_before_minimal == ViewKind.LYRICS:
+                self._load_lyrics_view()
             else:
                 self._previous_non_viz_view = self._view_before_minimal
                 self._restore_previous_table_view()
@@ -614,23 +738,28 @@ class YouTubeMusicTUI(App[None]):
 
         if self.window_mode == WindowLayoutMode.FULL:
             self._view_before_minimal = self.active_view
+            if self.active_view == ViewKind.LYRICS:
+                viz_widget.set_shape_mode(ShapeMode.KARAOKE)
 
         self.window_mode = WindowLayoutMode.SOLO_VISUAL
         self.active_view = ViewKind.VISUALIZER
-        self._set_visualizer_visibility(True)
+        self._set_center_panel_mode(ViewKind.VISUALIZER)
         self._apply_window_layout_classes()
         viz_widget.focus()
 
     def action_toggle_mini_bar(self) -> None:
         """[x] Alterna el modo Minimalista / Solo Barra de Reproducción."""
         viz_widget = self.query_one("#audio-visualizer", AudioVisualizerWidget)
+        lyrics_widget = self.query_one("#lyrics-view", LyricsViewWidget)
         if self.window_mode == WindowLayoutMode.MINI_BAR:
             self.window_mode = WindowLayoutMode.FULL
             self._apply_window_layout_classes()
             if self._view_before_minimal == ViewKind.VISUALIZER:
                 self.active_view = ViewKind.VISUALIZER
                 self._set_sidebar_highlight(ViewKind.VISUALIZER)
-                self._set_visualizer_visibility(True)
+                self._set_center_panel_mode(ViewKind.VISUALIZER)
+            elif self._view_before_minimal == ViewKind.LYRICS:
+                self._load_lyrics_view()
             else:
                 self._previous_non_viz_view = self._view_before_minimal
                 self._restore_previous_table_view()
@@ -640,12 +769,13 @@ class YouTubeMusicTUI(App[None]):
             self._view_before_minimal = self.active_view
 
         viz_widget.set_active(False)
+        lyrics_widget.set_active(False)
         self.window_mode = WindowLayoutMode.MINI_BAR
         self._apply_window_layout_classes()
         self.query_one("#btn-play-pause", Button).focus()
 
     # =========================================================================
-    # Gestión de Vistas, Sidebar y Modo Efecto Visual
+    # Gestión de Vistas, Sidebar, Pestaña Letra y Modo Efecto Visual
     # =========================================================================
 
     def _set_sidebar_highlight(self, target: ViewKind) -> None:
@@ -655,28 +785,68 @@ class YouTubeMusicTUI(App[None]):
         self.query_one("#btn-nav-queue", Button).set_class(
             target == ViewKind.QUEUE, "-active"
         )
+        self.query_one("#btn-nav-lyrics", Button).set_class(
+            target == ViewKind.LYRICS, "-active"
+        )
         self.query_one("#btn-nav-visualizer", Button).set_class(
             target == ViewKind.VISUALIZER, "-active"
         )
 
-    def _set_visualizer_visibility(self, show_viz: bool) -> None:
+    def _set_center_panel_mode(self, view: ViewKind) -> None:
         table = self.query_one("#tracks-table", DataTable)
+        lyrics_pane = self.query_one("#lyrics-pane", Vertical)
+        lyrics_widget = self.query_one("#lyrics-view", LyricsViewWidget)
         viz_pane = self.query_one("#visualizer-pane", Vertical)
         viz_widget = self.query_one("#audio-visualizer", AudioVisualizerWidget)
         hint = self.query_one("#view-hint", Label)
 
-        table.set_class(show_viz, "-hidden")
+        show_viz = view == ViewKind.VISUALIZER
+        show_lyrics = view == ViewKind.LYRICS
+        show_table = not show_viz and not show_lyrics
+
+        table.set_class(not show_table, "-hidden")
+        lyrics_pane.set_class(not show_lyrics, "-hidden")
         viz_pane.set_class(not show_viz, "-hidden")
+
+        lyrics_widget.set_active(show_lyrics)
         viz_widget.set_active(show_viz)
 
         if show_viz:
-            self.query_one("#view-title", Label).update(Text("Efecto Visual"))
+            mode_lbl = viz_widget.shape_mode.value
+            self.query_one("#view-title", Label).update(Text(f"Visualizador :: {mode_lbl}"))
             hint.update(
-                Text("[f] Forma  [c] Color  [z] Solo Visual  [v] Volver")
+                Text("[f] Forma/Karaoke  [c] Color  [z] Solo Visual  [v] Volver")
             )
             viz_widget.focus()
+        elif show_lyrics:
+            self._update_lyrics_header_title()
+            self._update_contextual_hint()
+            lyrics_widget.focus()
         else:
             self._update_contextual_hint()
+
+    def _set_visualizer_visibility(self, show_viz: bool) -> None:
+        self._set_center_panel_mode(
+            ViewKind.VISUALIZER if show_viz else self.active_view
+        )
+
+    def _update_lyrics_header_title(self) -> None:
+        if self.active_view != ViewKind.LYRICS:
+            return
+        cur = self.player.current_track
+        if cur is None:
+            self.query_one("#view-title", Label).update(Text("Letra :: Sin reproduccion"))
+            return
+        if self._lyrics_loading:
+            self.query_one("#view-title", Label).update(
+                Text(f"Letra :: {cur.titulo} [Cargando]")
+            )
+            return
+        src = self._current_lyrics.source if self._current_lyrics else "Sin letra"
+        sync_tag = "Sincronizada" if (self._current_lyrics and self._current_lyrics.synced) else src
+        self.query_one("#view-title", Label).update(
+            Text(f"Letra :: {cur.titulo} [{sync_tag}]")
+        )
 
     def _update_contextual_hint(self) -> None:
         hint = self.query_one("#view-hint", Label)
@@ -686,8 +856,20 @@ class YouTubeMusicTUI(App[None]):
             hint.update(Text("[Enter] Saltar  [s] Aleatorio  [l] Bucle  [d] Quitar"))
         elif self.active_view == ViewKind.SEARCH_RESULTS:
             hint.update(Text("[Enter] Play + Radio  [q] Encolar  [a] Guardar"))
+        elif self.active_view == ViewKind.LYRICS:
+            hint.update(Text("[Arriba/Abajo] Saltar verso  [r] Re-sincronizar  [z] Solo Letra  [k] Volver"))
         else:
             hint.update(Text("[Enter] Play  [q] Encolar  [a] Guardar  [d] Quitar"))
+
+    def _load_lyrics_view(self) -> None:
+        if self.window_mode != WindowLayoutMode.FULL:
+            self.window_mode = WindowLayoutMode.FULL
+            self._apply_window_layout_classes()
+        if self.active_view not in {ViewKind.VISUALIZER, ViewKind.LYRICS}:
+            self._previous_non_viz_view = self.active_view
+        self.active_view = ViewKind.LYRICS
+        self._set_sidebar_highlight(ViewKind.LYRICS)
+        self._set_center_panel_mode(ViewKind.LYRICS)
 
     def _refresh_queue_badge(self) -> None:
         count = len(self.player.queue)
@@ -720,7 +902,7 @@ class YouTubeMusicTUI(App[None]):
     ) -> None:
         self._current_table_title = title
         self.displayed_tracks = list(tracks)
-        if self.active_view != ViewKind.VISUALIZER:
+        if self.active_view not in {ViewKind.VISUALIZER, ViewKind.LYRICS}:
             self.query_one("#view-title", Label).update(Text(f"{title} ({len(tracks)})"))
 
         table = self.query_one("#tracks-table", DataTable)
@@ -858,6 +1040,10 @@ class YouTubeMusicTUI(App[None]):
     @on(Button.Pressed, "#btn-nav-queue")
     def _on_queue_pressed(self) -> None:
         self._load_queue_view()
+
+    @on(Button.Pressed, "#btn-nav-lyrics")
+    def _on_lyrics_pressed(self) -> None:
+        self._load_lyrics_view()
 
     @on(Button.Pressed, "#btn-nav-visualizer")
     def _on_visualizer_pressed(self) -> None:
@@ -998,13 +1184,29 @@ class YouTubeMusicTUI(App[None]):
     # =========================================================================
 
     def _get_selected_track(self) -> tuple[int, Track] | None:
-        if self.active_view == ViewKind.VISUALIZER:
+        if self.active_view in {ViewKind.VISUALIZER, ViewKind.LYRICS}:
             return None
         table = self.query_one("#tracks-table", DataTable)
         idx = table.cursor_row
         if 0 <= idx < len(self.displayed_tracks):
             return idx, self.displayed_tracks[idx]
         return None
+
+    def action_toggle_lyrics(self) -> None:
+        """[k] Abre o cierra la pestaña de Letra sincronizada."""
+        if self.window_mode == WindowLayoutMode.SOLO_VISUAL:
+            self.window_mode = WindowLayoutMode.FULL
+            self._apply_window_layout_classes()
+            self._load_lyrics_view()
+            return
+        if self.window_mode == WindowLayoutMode.MINI_BAR:
+            self.window_mode = WindowLayoutMode.FULL
+            self._apply_window_layout_classes()
+
+        if self.active_view == ViewKind.LYRICS:
+            self._restore_previous_table_view()
+        else:
+            self._load_lyrics_view()
 
     def action_toggle_visualizer(self) -> None:
         if self.window_mode == WindowLayoutMode.SOLO_VISUAL:
@@ -1017,16 +1219,19 @@ class YouTubeMusicTUI(App[None]):
         if self.active_view == ViewKind.VISUALIZER:
             self._restore_previous_table_view()
         else:
-            self._previous_non_viz_view = self.active_view
+            if self.active_view != ViewKind.LYRICS:
+                self._previous_non_viz_view = self.active_view
             self.active_view = ViewKind.VISUALIZER
             self._set_sidebar_highlight(ViewKind.VISUALIZER)
-            self._set_visualizer_visibility(True)
+            self._set_center_panel_mode(ViewKind.VISUALIZER)
 
     def action_cycle_viz_shape(self) -> None:
         viz = self.query_one("#audio-visualizer", AudioVisualizerWidget)
         shape = viz.cycle_shape()
+        if self.active_view == ViewKind.VISUALIZER and self.window_mode != WindowLayoutMode.SOLO_VISUAL:
+            self.query_one("#view-title", Label).update(Text(f"Visualizador :: {shape.value}"))
         if self.window_mode != WindowLayoutMode.SOLO_VISUAL:
-            self.notify(f"[f] Forma: {shape.value}", timeout=1.6)
+            self.notify(f"[f] Modo visual: {shape.value}", timeout=1.6)
 
     def action_cycle_viz_color(self) -> None:
         viz = self.query_one("#audio-visualizer", AudioVisualizerWidget)
@@ -1124,6 +1329,15 @@ class YouTubeMusicTUI(App[None]):
                     saved_path = self.yt.download_track_offline(track)
                     self.db.set_song_local_path(track.youtube_id, str(saved_path))
                     track.ruta_local = str(saved_path)
+                    # Cachear también la letra sincronizada para reproducción Offline
+                    if not track.letra_lrc and not self.db.get_song_lyrics(track.youtube_id):
+                        try:
+                            doc = self.lyrics_service.fetch_lyrics(track)
+                            if doc.raw_text:
+                                self.db.save_song_lyrics_if_exists(track.youtube_id, doc.raw_text)
+                                track.letra_lrc = doc.raw_text
+                        except Exception:
+                            pass
                     completed += 1
                 except Exception:
                     failed += 1
@@ -1178,6 +1392,8 @@ class YouTubeMusicTUI(App[None]):
             self.query_one("#btn-play-pause", Button).focus()
         elif self.active_view == ViewKind.VISUALIZER:
             self.query_one("#audio-visualizer", AudioVisualizerWidget).focus()
+        elif self.active_view == ViewKind.LYRICS:
+            self.query_one("#lyrics-view", LyricsViewWidget).focus()
         else:
             self.query_one("#tracks-table", DataTable).focus()
 
@@ -1339,7 +1555,7 @@ class YouTubeMusicTUI(App[None]):
         enabled = self.player.toggle_shuffle()
         btn = self.query_one("#btn-shuffle", Button)
         btn.set_class(enabled, "-toggled")
-        btn.label = Text("[Shuffle: On]" if enabled else "[Shuffle]")
+        self._update_shuffle_loop_labels()
         if self.active_view == ViewKind.QUEUE:
             self._load_queue_view()
         estado = "activado" if enabled else "desactivado"
@@ -1348,7 +1564,7 @@ class YouTubeMusicTUI(App[None]):
     def action_cycle_loop(self) -> None:
         mode = self.player.cycle_loop()
         btn = self.query_one("#btn-loop", Button)
-        btn.label = Text(f"[Loop: {mode.value}]")
+        self._update_shuffle_loop_labels()
         btn.set_class(mode != LoopMode.OFF, "-toggled")
 
     def action_volume_up(self) -> None:
@@ -1494,10 +1710,137 @@ class YouTubeMusicTUI(App[None]):
             tags.append("[Radio]")
         return f"{track.canal} :: {' '.join(tags)}" if tags else track.canal
 
+    def _get_lyrics_state(self) -> tuple[LyricsDocument | None, bool]:
+        return (self._current_lyrics, self._lyrics_loading)
+
+    def _load_lyrics_for_track(self, track: Track, force_refresh: bool = False) -> None:
+        """Carga letra verificada desde RAM/SQLite en 0ms, o re-verifica en segundo plano."""
+        self._lyrics_token += 1
+        token = self._lyrics_token
+        legacy_fallback: str | None = None
+
+        if force_refresh:
+            self.lyrics_service.invalidate(track.youtube_id)
+        else:
+            cached = self.lyrics_service.get_cached(track.youtube_id)
+            if cached is not None:
+                self._current_lyrics = cached
+                self._lyrics_loading = False
+                self._update_lyrics_header_title()
+                return
+
+            stored_lrc = track.letra_lrc or self.db.get_song_lyrics(track.youtube_id)
+            if stored_lrc:
+                if is_verified_lyrics_payload(stored_lrc):
+                    doc = parse_lyrics_payload(
+                        track.youtube_id,
+                        stored_lrc,
+                        duration=float(track.duracion or 0),
+                        source="Offline",
+                    )
+                    self.lyrics_service.put_cached(doc)
+                    self._current_lyrics = doc
+                    self._lyrics_loading = False
+                    self._update_lyrics_header_title()
+                    return
+                # Caché legado v1 sin etiqueta [fp_ver:2]: validar cordura temporal y re-verificar
+                dur = float(track.duracion or 0)
+                if dur <= 0 or max_lrc_timestamp(stored_lrc) <= dur + 18.0:
+                    legacy_fallback = stored_lrc
+                else:
+                    self.db.clear_song_lyrics(track.youtube_id)
+                    track.letra_lrc = None
+
+        self._current_lyrics = None
+        self._lyrics_loading = True
+        self._update_lyrics_header_title()
+        self._fetch_lyrics_worker(
+            track,
+            token,
+            force_refresh=force_refresh or (legacy_fallback is not None),
+            legacy_fallback=legacy_fallback,
+        )
+
+    @work(thread=True, exclusive=True, group="lyrics_fetch")
+    def _fetch_lyrics_worker(
+        self,
+        track: Track,
+        token: int,
+        force_refresh: bool = False,
+        legacy_fallback: str | None = None,
+    ) -> None:
+        try:
+            doc = self.lyrics_service.fetch_lyrics(
+                track,
+                duration_hint=float(track.duracion or 0),
+                force_refresh=force_refresh,
+            )
+            if doc.raw_text:
+                self.db.save_song_lyrics_if_exists(track.youtube_id, doc.raw_text)
+                track.letra_lrc = doc.raw_text
+            elif doc.network_verified:
+                self.db.clear_song_lyrics(track.youtube_id)
+                track.letra_lrc = None
+            elif legacy_fallback:
+                doc = parse_lyrics_payload(
+                    track.youtube_id,
+                    legacy_fallback,
+                    duration=float(track.duracion or 0),
+                    source="Offline",
+                )
+        except Exception:
+            if legacy_fallback:
+                doc = parse_lyrics_payload(
+                    track.youtube_id,
+                    legacy_fallback,
+                    duration=float(track.duracion or 0),
+                    source="Offline",
+                )
+            else:
+                doc = LyricsDocument(
+                    youtube_id=track.youtube_id,
+                    synced=False,
+                    source="Sin letra",
+                    lines=[],
+                    raw_text="",
+                    network_verified=False,
+                )
+        self.call_from_thread(self._commit_lyrics_result, doc, token)
+
+    def action_refresh_lyrics(self) -> None:
+        """[r] Fuerza la re-sincronización de la letra de la canción actual ignorando caché."""
+        cur = self.player.current_track
+        if cur is None:
+            self.notify("[!] No hay ninguna cancion en reproduccion.", severity="warning", timeout=2.2)
+            return
+        self._load_lyrics_for_track(cur, force_refresh=True)
+        if self.active_view == ViewKind.LYRICS:
+            self.query_one("#lyrics-view", LyricsViewWidget)._tick_frame()
+        elif self.active_view == ViewKind.VISUALIZER:
+            viz = self.query_one("#audio-visualizer", AudioVisualizerWidget)
+            if viz.shape_mode == ShapeMode.KARAOKE:
+                viz._tick_frame()
+        if self.window_mode != WindowLayoutMode.SOLO_VISUAL:
+            self.notify(f"[..] Re-sincronizando letra: {cur.titulo}", timeout=2.0)
+
+    def _commit_lyrics_result(self, doc: LyricsDocument, token: int) -> None:
+        if token != self._lyrics_token:
+            return
+        self._current_lyrics = doc
+        self._lyrics_loading = False
+        self._update_lyrics_header_title()
+        if self.active_view == ViewKind.LYRICS:
+            self.query_one("#lyrics-view", LyricsViewWidget)._tick_frame()
+        elif self.active_view == ViewKind.VISUALIZER:
+            viz = self.query_one("#audio-visualizer", AudioVisualizerWidget)
+            if viz.shape_mode == ShapeMode.KARAOKE:
+                viz._tick_frame()
+
     def _start_playback(self, track: Track) -> None:
         self._play_token += 1
         token = self._play_token
         self._preloaded_target_id = None
+        self._load_lyrics_for_track(track)
 
         # Si la pista no trae ruta_local en memoria, consultar SQLite o disco offline
         if not track.tiene_archivo_local:
@@ -1614,6 +1957,9 @@ class YouTubeMusicTUI(App[None]):
             self.query_one("#track-progress", TrackProgressBar).set_ratio(0.0)
 
     def _reset_now_playing_ui(self) -> None:
+        self._lyrics_token += 1
+        self._current_lyrics = None
+        self._lyrics_loading = False
         self.query_one("#np-title", Static).update(Text("Sin reproduccion activa"))
         self.query_one("#np-channel", Static).update(Text("Selecciona o busca una pista"))
         self.query_one("#track-progress", TrackProgressBar).set_ratio(0.0)
@@ -1638,6 +1984,9 @@ class YouTubeMusicTUI(App[None]):
             table.move_cursor(row=saved_cursor)
 
     def _update_transport_buttons(self, paused: bool) -> None:
+        if paused == self._last_paused_state:
+            return
+        self._last_paused_state = paused
         btn = self.query_one("#btn-play-pause", Button)
         btn.label = Text("[Play]" if paused else "[Pause]")
 
@@ -1645,8 +1994,19 @@ class YouTubeMusicTUI(App[None]):
         vol_lbl = self.query_one("#vol-label", Static)
         mute_btn = self.query_one("#btn-mute", Button)
         mute_btn.set_class(muted, "-muted")
-        mute_btn.label = Text("[Muted]" if muted else "[Mute]")
 
+        compact_vol = self._width_tier != "full"
+        if compact_vol:
+            mute_btn.label = Text("[M]" if not muted else "[X]")
+            txt = Text()
+            if muted:
+                txt.append("MUTE", style="bold #f38ba8")
+            else:
+                txt.append(f"{volume:>3}%", style="bold #cdd6f4")
+            vol_lbl.update(txt)
+            return
+
+        mute_btn.label = Text("[Muted]" if muted else "[Mute]")
         segments = 6
         filled = int(round((volume / 100.0) * segments))
         filled = max(0, min(segments, filled))
@@ -1671,13 +2031,23 @@ class YouTubeMusicTUI(App[None]):
 
         if status.current_track is None:
             pbar.set_ratio(0.0)
-            elapsed_lbl.update(Text("00:00"))
-            total_lbl.update(Text("00:00"))
+            if self._last_elapsed_txt != "00:00":
+                self._last_elapsed_txt = "00:00"
+                elapsed_lbl.update(Text("00:00"))
+            if self._last_total_txt != "00:00":
+                self._last_total_txt = "00:00"
+                total_lbl.update(Text("00:00"))
             return
 
         pbar.set_ratio(status.progress_ratio)
-        elapsed_lbl.update(Text(format_seconds(status.time_pos)))
-        total_lbl.update(Text(format_seconds(status.duration)))
+        elapsed_txt = format_seconds(status.time_pos)
+        total_txt = format_seconds(status.duration)
+        if elapsed_txt != self._last_elapsed_txt:
+            self._last_elapsed_txt = elapsed_txt
+            elapsed_lbl.update(Text(elapsed_txt))
+        if total_txt != self._last_total_txt:
+            self._last_total_txt = total_txt
+            total_lbl.update(Text(total_txt))
         self._update_transport_buttons(paused=not status.is_playing)
 
         if status.is_playing and status.progress_ratio >= 0.70:
@@ -1709,6 +2079,12 @@ def main() -> None:
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
+        "-k",
+        "--karaoke",
+        action="store_true",
+        help="Iniciar directamente en la pestana de Letra / Karaoke sincronizado.",
+    )
+    mode_group.add_argument(
         "-v",
         "--visualizer",
         action="store_true",
@@ -1737,6 +2113,8 @@ def main() -> None:
     start_mode = "normal"
     if args.solo_visual:
         start_mode = "solo-visual"
+    elif args.karaoke:
+        start_mode = "karaoke"
     elif args.visualizer:
         start_mode = "visualizer"
     elif args.mini:

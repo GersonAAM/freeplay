@@ -25,7 +25,7 @@ Repository = "https://github.com/GersonAAM/freeplay"
 freeplay = "app:main"
 
 [tool.setuptools]
-py-modules = ["app", "database", "player", "visualizer", "youtube_service"]
+py-modules = ["app", "database", "lyrics_service", "player", "visualizer", "youtube_service"]
 include-package-data = true
 
 [tool.setuptools.data-files]
