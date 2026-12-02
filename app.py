@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import sys
+import time
 from enum import StrEnum
 from pathlib import Path
 from typing import Callable
@@ -11,6 +12,7 @@ from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.coordinate import Coordinate
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
@@ -38,6 +40,7 @@ from player import (
     EQ_MIN_DB,
     AudioPlayer,
     LoopMode,
+    QueueItem,
     QueueSource,
 )
 from visualizer import (
@@ -486,12 +489,20 @@ class YouTubeMusicTUI(App[None]):
         self._lyrics_loading: bool = False
         self._lyrics_offset_sec: float = 0.0
 
-        # Estado responsivo y caché de polling
+        # Estado responsivo y caché de polling / UI / sesión
         self._width_tier: str = "full"
         self._col_keys: list[object] = []
         self._last_elapsed_txt: str = "00:00"
         self._last_total_txt: str = "00:00"
         self._last_paused_state: bool | None = None
+        self._marked_row_idx: int | None = None
+        self._last_table_width: int = -1
+        self._last_vol_ui_state: tuple[int, bool, str] | None = None
+        self._playback_origin: str = "library"
+        self._origin_playlist_id: int | None = None
+        self._origin_playlist_name: str = ""
+        self._last_search_query: str = ""
+        self._last_session_save_mono: float = 0.0
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="main-workspace"):
@@ -609,8 +620,15 @@ class YouTubeMusicTUI(App[None]):
         self._col_keys = list(table.add_columns("#", "Titulo", "Canal", "Duracion"))
         self._apply_responsive_layout(self.size.width, self.size.height)
         self._refresh_playlists_sidebar()
-        self._load_library_view()
-        self._update_volume_ui(75, False)
+
+        restored = False
+        if not self._initial_query:
+            restored = self._restore_session_state()
+
+        if not restored:
+            self._load_library_view()
+            self._update_volume_ui(self.player.volume, self.player.is_muted)
+
         table.focus()
         self.set_interval(0.25, self._poll_player_status)
 
@@ -671,8 +689,7 @@ class YouTubeMusicTUI(App[None]):
 
         self._refresh_queue_badge()
         self._update_shuffle_loop_labels()
-        st = self.player.get_status()
-        self._update_volume_ui(st.volume, st.muted)
+        self._update_volume_ui(self.player.volume, self.player.is_muted)
 
     def _update_shuffle_loop_labels(self) -> None:
         shuf_btn = self.query_one("#btn-shuffle", Button)
@@ -687,8 +704,9 @@ class YouTubeMusicTUI(App[None]):
             loop_btn.label = Text(f"[Loop: {mode.value}]")
 
     def _resize_table_columns(self, term_width: int) -> None:
-        if len(self._col_keys) != 4:
+        if len(self._col_keys) != 4 or term_width == self._last_table_width:
             return
+        self._last_table_width = term_width
         table = self.query_one("#tracks-table", DataTable)
         sidebar_w = 19 if term_width < 78 else (22 if term_width < 98 else 26)
         avail = max(32, term_width - sidebar_w - 10)
@@ -705,7 +723,223 @@ class YouTubeMusicTUI(App[None]):
                 col.width = col_w
         table.refresh()
 
+    def _save_session_state(self) -> None:
+        """Persiste de forma atómica y ligera la última canción buscada o playlist activa."""
+        queue_items = self.player.queue_items
+        cur_track = self.player.current_track
+        if not queue_items and cur_track is None and not self.last_search_tracks:
+            return
+
+        _, pos, dur, _ = self.player.get_smooth_playback_state()
+        if dur > 0 and dur - pos < 3.0:
+            pos = 0.0
+
+        cur_idx = self.player.current_index
+        if cur_idx < 0 and cur_track is not None:
+            for i, item in enumerate(queue_items):
+                if item.track.youtube_id == cur_track.youtube_id:
+                    cur_idx = i
+                    break
+
+        serialized_queue = [
+            self.db.track_to_session_dict(item.track, source=item.source.value)
+            for item in queue_items[:300]
+        ]
+        serialized_search = [
+            self.db.track_to_session_dict(t)
+            for t in self.last_search_tracks[:30]
+        ]
+
+        payload: dict[str, object] = {
+            "version": 1,
+            "origin": self._playback_origin,
+            "playlist_id": self._origin_playlist_id,
+            "playlist_name": self._origin_playlist_name,
+            "search_query": self._last_search_query,
+            "search_label": self.last_search_label,
+            "search_is_playlist": self._search_is_playlist,
+            "search_tracks": serialized_search,
+            "auto_radio": self._auto_radio_enabled,
+            "current_index": cur_idx,
+            "position_sec": round(max(0.0, pos), 2),
+            "queue": serialized_queue,
+            "shuffle": self.player.shuffle_enabled,
+            "loop_mode": self.player.loop_mode.value,
+            "volume": self.player.volume,
+            "muted": self.player.is_muted,
+            "eq_gains": self.player.eq_gains,
+            "eq_preset": self.player.eq_preset_name,
+        }
+        self.db.save_session_state(payload)
+        self._last_session_save_mono = time.monotonic()
+
+    def _restore_session_state(self) -> bool:
+        """Restaura al abrir la última canción buscada o playlist en pausa lista (0 red/CPU)."""
+        data = self.db.load_session_state()
+        if not data:
+            return False
+
+        raw_vol = data.get("volume", 75)
+        raw_muted = bool(data.get("muted", False))
+        try:
+            vol = max(0, min(100, int(raw_vol)))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            vol = 75
+        self.player.set_volume_and_mute(vol, raw_muted)
+
+        raw_eq = data.get("eq_gains")
+        if isinstance(raw_eq, list) and len(raw_eq) == len(EQ_BAND_LABELS):
+            try:
+                self.player.set_eq_gains(
+                    [int(g) for g in raw_eq],
+                    preset_name=str(data.get("eq_preset") or "Plano"),
+                )
+            except Exception:
+                pass
+
+        shuffle = bool(data.get("shuffle", False))
+        raw_loop = str(data.get("loop_mode") or LoopMode.OFF.value)
+        loop_mode = next((m for m in LoopMode if m.value == raw_loop), LoopMode.OFF)
+        self.player.set_shuffle_and_loop(shuffle, loop_mode)
+
+        shuf_btn = self.query_one("#btn-shuffle", Button)
+        shuf_btn.set_class(shuffle, "-toggled")
+        loop_btn = self.query_one("#btn-loop", Button)
+        loop_btn.set_class(loop_mode != LoopMode.OFF, "-toggled")
+        self._update_shuffle_loop_labels()
+        self._update_volume_ui(vol, raw_muted)
+
+        raw_queue = data.get("queue")
+        restored_items: list[QueueItem] = []
+        if isinstance(raw_queue, list):
+            for entry in raw_queue[:300]:
+                tr, src_name = self.db.track_from_session_dict(entry)
+                if tr is None:
+                    continue
+                src = next((s for s in QueueSource if s.value == src_name), QueueSource.CONTEXT)
+                restored_items.append(QueueItem(track=tr, source=src))
+
+        raw_search = data.get("search_tracks")
+        restored_search: list[Track] = []
+        if isinstance(raw_search, list):
+            for entry in raw_search[:30]:
+                tr, _ = self.db.track_from_session_dict(entry)
+                if tr is not None:
+                    restored_search.append(tr)
+
+        if not restored_items and not restored_search:
+            return False
+
+        all_tracks = [i.track for i in restored_items] + restored_search
+        self.db.hydrate_local_paths(all_tracks)
+
+        origin = str(data.get("origin") or "library")
+        pl_id_raw = data.get("playlist_id")
+        pl_id = int(pl_id_raw) if isinstance(pl_id_raw, int) else None
+        pl_name = str(data.get("playlist_name") or "")
+        self._playback_origin = origin
+        self._origin_playlist_id = pl_id
+        self._origin_playlist_name = pl_name
+        self._auto_radio_enabled = bool(data.get("auto_radio", False))
+        self._last_search_query = str(data.get("search_query") or "")
+        self.last_search_label = str(data.get("search_label") or "")
+        self._search_is_playlist = bool(data.get("search_is_playlist", False))
+        self.last_search_tracks = restored_search
+
+        try:
+            cur_idx = int(data.get("current_index", 0))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            cur_idx = 0
+        try:
+            pos_sec = max(0.0, float(data.get("position_sec", 0.0)))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            pos_sec = 0.0
+
+        chosen: Track | None = None
+        if restored_items:
+            unshuffled_ctx = [i.track for i in restored_items if i.source == QueueSource.CONTEXT]
+            chosen = self.player.restore_session_queue(
+                restored_items,
+                cur_idx,
+                unshuffled_ctx,
+                position_sec=pos_sec,
+            )
+            self._refresh_queue_badge()
+
+        # Restaurar la vista correspondiente (Playlist o Búsqueda o Cola/Biblioteca)
+        if origin == "playlist" and pl_id is not None:
+            pl_meta = self.db.get_playlist(pl_id)
+            if pl_meta is not None:
+                self._load_playlist_view(pl_meta.id, pl_meta.nombre)
+                olist = self.query_one("#playlists-list", OptionList)
+                for opt_idx in range(olist.option_count):
+                    opt = olist.get_option_at_index(opt_idx)
+                    if opt.id and opt.id.startswith(f"pl:{pl_meta.id}:"):
+                        olist.highlighted = opt_idx
+                        break
+            else:
+                self._load_library_view()
+        elif origin == "search" and restored_search:
+            self.active_view = ViewKind.SEARCH_RESULTS
+            self._previous_non_viz_view = ViewKind.SEARCH_RESULTS
+            self.active_playlist_id = None
+            self._set_visualizer_visibility(False)
+            self._set_sidebar_highlight(ViewKind.SEARCH_RESULTS)
+            if self._last_search_query:
+                self.query_one("#search-input", Input).value = self._last_search_query
+            self._render_tracks_table(
+                self.last_search_label or "Ultima Busqueda",
+                restored_search,
+            )
+        elif restored_items and chosen is not None and self.db.get_song_by_youtube_id(chosen.youtube_id) is None:
+            self._load_queue_view()
+        else:
+            self._load_library_view()
+
+        if chosen is not None:
+            table = self.query_one("#tracks-table", DataTable)
+            for row_i, tr in enumerate(self.displayed_tracks):
+                if tr.youtube_id == chosen.youtube_id:
+                    table.move_cursor(row=row_i)
+                    break
+
+            dur = float(chosen.duracion or 0)
+            resume_pos = self.player.get_smooth_playback_state()[1]
+            ratio = max(0.0, min(1.0, resume_pos / dur)) if dur > 0 else 0.0
+            self.query_one("#np-title", Static).update(Text(f"[||] {chosen.titulo}"))
+            self.query_one("#np-channel", Static).update(
+                Text(self._format_channel_status(chosen, is_local=chosen.tiene_archivo_local))
+            )
+            self.query_one("#track-progress", TrackProgressBar).set_ratio(ratio)
+            elapsed_txt = format_seconds(resume_pos)
+            total_txt = format_seconds(dur)
+            self._last_elapsed_txt = elapsed_txt
+            self._last_total_txt = total_txt
+            self.query_one("#time-elapsed", Label).update(Text(elapsed_txt))
+            self.query_one("#time-total", Label).update(Text(total_txt))
+            self._update_transport_buttons(paused=True)
+
+            # Cargar letra verificada en caché offline en 0ms sin lanzar red en arranque
+            stored_lrc = self.db.get_song_lyrics(chosen.youtube_id)
+            if stored_lrc and is_verified_lyrics_payload(stored_lrc):
+                doc = parse_lyrics_payload(
+                    chosen.youtube_id,
+                    stored_lrc,
+                    duration=dur,
+                    source="Offline",
+                )
+                self.lyrics_service.put_cached(doc)
+                self._current_lyrics = doc
+                self._lyrics_loading = False
+
+            self.notify(
+                f"[*] Sesion restaurada: {chosen.titulo} ({elapsed_txt}) -- [Espacio] para continuar",
+                timeout=3.2,
+            )
+        return True
+
     def on_unmount(self) -> None:
+        self._save_session_state()
         self.audio_engine.stop()
         self.player.shutdown()
 
@@ -912,6 +1146,7 @@ class YouTubeMusicTUI(App[None]):
 
         table = self.query_one("#tracks-table", DataTable)
         table.clear()
+        self._marked_row_idx = None
         current_yt = (
             self.player.current_track.youtube_id if self.player.current_track else None
         )
@@ -922,6 +1157,8 @@ class YouTubeMusicTUI(App[None]):
                 if queue_sources is not None
                 else bool(current_yt and track.youtube_id == current_yt)
             )
+            if is_current and self._marked_row_idx is None:
+                self._marked_row_idx = idx - 1
             marker = "[>]" if is_current else str(idx)
             local_badge = " [OFFLINE]" if track.tiene_archivo_local else ""
             channel_display = track.canal
@@ -1131,6 +1368,19 @@ class YouTubeMusicTUI(App[None]):
 
         self._radio_token += 1
         self._radio_fetching = False
+
+        if self.active_view == ViewKind.PLAYLIST and self.active_playlist_id is not None:
+            self._playback_origin = "playlist"
+            self._origin_playlist_id = self.active_playlist_id
+            self._origin_playlist_name = self.active_playlist_name
+        elif self.active_view == ViewKind.SEARCH_RESULTS:
+            self._playback_origin = "search"
+            self._origin_playlist_id = None
+            self._origin_playlist_name = ""
+        else:
+            self._playback_origin = "library"
+            self._origin_playlist_id = None
+            self._origin_playlist_name = ""
 
         if is_single_choice:
             self._auto_radio_enabled = True
@@ -1409,6 +1659,10 @@ class YouTubeMusicTUI(App[None]):
                 idx, _ = sel
                 self._activate_row_selection(idx)
             return
+        if self.player.has_pending_resume:
+            resume_sec = self.player.consume_pending_resume()
+            self._start_playback(self.player.current_track, start_at_sec=resume_sec)
+            return
         paused = self.player.toggle_pause()
         self._update_transport_buttons(paused=paused)
 
@@ -1426,6 +1680,18 @@ class YouTubeMusicTUI(App[None]):
             self._radio_token += 1
             self._radio_fetching = False
             self._auto_radio_enabled = True
+            if self.active_view == ViewKind.PLAYLIST and self.active_playlist_id is not None:
+                self._playback_origin = "playlist"
+                self._origin_playlist_id = self.active_playlist_id
+                self._origin_playlist_name = self.active_playlist_name
+            elif self.active_view == ViewKind.SEARCH_RESULTS:
+                self._playback_origin = "search"
+                self._origin_playlist_id = None
+                self._origin_playlist_name = ""
+            else:
+                self._playback_origin = "library"
+                self._origin_playlist_id = None
+                self._origin_playlist_name = ""
             self._start_playback(track)
             self._maybe_replenish_radio()
             self.notify(f"[>] Reproduciendo: {track.titulo}", timeout=2.2)
@@ -1574,15 +1840,15 @@ class YouTubeMusicTUI(App[None]):
 
     def action_volume_up(self) -> None:
         vol = self.player.change_volume(5)
-        self._update_volume_ui(vol, self.player.get_status().muted)
+        self._update_volume_ui(vol, self.player.is_muted)
 
     def action_volume_down(self) -> None:
         vol = self.player.change_volume(-5)
-        self._update_volume_ui(vol, self.player.get_status().muted)
+        self._update_volume_ui(vol, self.player.is_muted)
 
     def action_toggle_mute(self) -> None:
         muted = self.player.toggle_mute()
-        self._update_volume_ui(self.player.get_status().volume, muted)
+        self._update_volume_ui(self.player.volume, muted)
 
     # =========================================================================
     # Workers: Búsqueda, Radio Anti-Clones y Reproducción Inteligente Offline/JIT
@@ -1614,6 +1880,7 @@ class YouTubeMusicTUI(App[None]):
             self.active_playlist_id = None
             self._set_visualizer_visibility(False)
             self._set_sidebar_highlight(ViewKind.SEARCH_RESULTS)
+            self._last_search_query = query_or_url
             self.last_search_label = label
             self.last_search_tracks = tracks
             self._search_is_playlist = label.startswith("Playlist YT:")
@@ -1883,17 +2150,21 @@ class YouTubeMusicTUI(App[None]):
             if viz.shape_mode == ShapeMode.KARAOKE:
                 viz._tick_frame()
 
-    def _start_playback(self, track: Track) -> None:
+    def _start_playback(self, track: Track, start_at_sec: float = 0.0) -> None:
         self._play_token += 1
         token = self._play_token
         self._preloaded_target_id = None
+        pos = max(0.0, float(start_at_sec))
 
         # Corte atómico: detiene la pista anterior y resetea el reloj antes de cargar letra o stream
-        self.player.prepare_track_switch(track)
-        self.query_one("#track-progress", TrackProgressBar).set_ratio(0.0)
-        if self._last_elapsed_txt != "00:00":
-            self._last_elapsed_txt = "00:00"
-            self.query_one("#time-elapsed", Label).update(Text("00:00"))
+        self.player.prepare_track_switch(track, start_at_sec=pos)
+        dur = float(track.duracion or 0)
+        init_ratio = max(0.0, min(1.0, pos / dur)) if dur > 0 else 0.0
+        self.query_one("#track-progress", TrackProgressBar).set_ratio(init_ratio)
+        elapsed_txt = format_seconds(pos)
+        if self._last_elapsed_txt != elapsed_txt:
+            self._last_elapsed_txt = elapsed_txt
+            self.query_one("#time-elapsed", Label).update(Text(elapsed_txt))
         self._load_lyrics_for_track(track)
 
         # Si la pista no trae ruta_local en memoria, consultar SQLite o disco offline
@@ -1907,7 +2178,7 @@ class YouTubeMusicTUI(App[None]):
                     track.ruta_local = str(disk_hit)
 
         # Reproducción Inteligente Offline-First: reproducir desde disco sin red si existe
-        if self.player.play_local_if_available(track):
+        if self.player.play_local_if_available(track, start_at_sec=pos):
             self._consecutive_errors = 0
             self.query_one("#np-title", Static).update(Text(track.titulo))
             self.query_one("#np-channel", Static).update(
@@ -1916,16 +2187,21 @@ class YouTubeMusicTUI(App[None]):
             self._update_transport_buttons(paused=False)
             self._refresh_playing_or_queue_table()
             self._maybe_replenish_radio()
+            self._save_session_state()
             return
 
         self.query_one("#np-title", Static).update(Text(f"[..] Cargando: {track.titulo}"))
         self.query_one("#np-channel", Static).update(
             Text(self._format_channel_status(track, is_local=False))
         )
-        self._resolve_and_play_worker(track, token)
+        self._refresh_playing_or_queue_table()
+        self._save_session_state()
+        self._resolve_and_play_worker(track, token, start_at_sec=pos)
 
     @work(thread=True, exclusive=True, group="yt_stream_play")
-    def _resolve_and_play_worker(self, track: Track, token: int) -> None:
+    def _resolve_and_play_worker(
+        self, track: Track, token: int, start_at_sec: float = 0.0
+    ) -> None:
         try:
             was_cached = self.yt.has_valid_preload(track.youtube_id)
             resolved = self.yt.resolve_audio_stream(track)
@@ -1934,17 +2210,22 @@ class YouTubeMusicTUI(App[None]):
             return
 
         self.call_from_thread(
-            self._commit_resolved_stream, track, resolved, token, was_cached
+            self._commit_resolved_stream, track, resolved, token, was_cached, start_at_sec
         )
 
     def _commit_resolved_stream(
-        self, track: Track, resolved: ResolvedStream, token: int, was_cached: bool
+        self,
+        track: Track,
+        resolved: ResolvedStream,
+        token: int,
+        was_cached: bool,
+        start_at_sec: float = 0.0,
     ) -> None:
         if token != self._play_token:
             return
 
         self._consecutive_errors = 0
-        self.player.start_resolved_stream(track, resolved)
+        self.player.start_resolved_stream(track, resolved, start_at_sec=start_at_sec)
         self.query_one("#np-title", Static).update(Text(track.titulo))
         self.query_one("#np-channel", Static).update(
             Text(self._format_channel_status(track, is_local=False))
@@ -2024,8 +2305,8 @@ class YouTubeMusicTUI(App[None]):
 
     def _refresh_playing_or_queue_table(self) -> None:
         table = self.query_one("#tracks-table", DataTable)
-        saved_cursor = table.cursor_row
         if self.active_view == ViewKind.QUEUE:
+            saved_cursor = table.cursor_row
             suffix = " :: Radio Automatica" if self._auto_radio_enabled else ""
             items = self.player.queue_items
             self._render_tracks_table(
@@ -2033,10 +2314,37 @@ class YouTubeMusicTUI(App[None]):
                 [item.track for item in items],
                 queue_sources=[item.source for item in items],
             )
-        else:
-            self._render_tracks_table(self._current_table_title, self.displayed_tracks)
-        if 0 <= saved_cursor < len(self.displayed_tracks):
-            table.move_cursor(row=saved_cursor)
+            if 0 <= saved_cursor < len(self.displayed_tracks):
+                table.move_cursor(row=saved_cursor)
+            return
+
+        # Actualización O(1) del indicador [>] sin vaciar ni recrear filas
+        current_yt = (
+            self.player.current_track.youtube_id if self.player.current_track else None
+        )
+        new_idx: int | None = None
+        if current_yt:
+            for i, tr in enumerate(self.displayed_tracks):
+                if tr.youtube_id == current_yt:
+                    new_idx = i
+                    break
+
+        old_idx = self._marked_row_idx
+        if old_idx == new_idx:
+            return
+
+        row_count = table.row_count
+        if old_idx is not None and 0 <= old_idx < row_count:
+            try:
+                table.update_cell_at(Coordinate(old_idx, 0), Text(str(old_idx + 1)))
+            except Exception:
+                pass
+        if new_idx is not None and 0 <= new_idx < row_count:
+            try:
+                table.update_cell_at(Coordinate(new_idx, 0), Text("[>]"))
+            except Exception:
+                pass
+        self._marked_row_idx = new_idx
 
     def _update_transport_buttons(self, paused: bool) -> None:
         if paused == self._last_paused_state:
@@ -2046,6 +2354,10 @@ class YouTubeMusicTUI(App[None]):
         btn.label = Text("[Play]" if paused else "[Pause]")
 
     def _update_volume_ui(self, volume: int, muted: bool) -> None:
+        state_key = (volume, muted, self._width_tier)
+        if state_key == self._last_vol_ui_state:
+            return
+        self._last_vol_ui_state = state_key
         vol_lbl = self.query_one("#vol-label", Static)
         mute_btn = self.query_one("#btn-mute", Button)
         mute_btn.set_class(muted, "-muted")
@@ -2127,6 +2439,9 @@ class YouTubeMusicTUI(App[None]):
 
         if status.is_playing and status.progress_ratio >= 0.70:
             self._maybe_replenish_radio()
+
+        if status.is_playing and (time.monotonic() - self._last_session_save_mono) >= 15.0:
+            self._save_session_state()
 
         if status.is_playing and status.progress_ratio >= 0.80:
             nxt = self.player.peek_next_track(manual=False)

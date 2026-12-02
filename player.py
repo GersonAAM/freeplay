@@ -89,6 +89,7 @@ class _LibMpvBackend:
         self._state_lock = threading.Lock()
         self._play_seq: int = 0
         self._file_loaded: bool = False
+        self._pending_seek_sec: float = 0.0
         self._player = mpv.MPV(
             video=False,
             ytdl=False,
@@ -107,6 +108,13 @@ class _LibMpvBackend:
         def _handle_file_loaded(_event: object) -> None:
             with self._state_lock:
                 self._file_loaded = True
+                seek_target = self._pending_seek_sec
+                self._pending_seek_sec = 0.0
+            if seek_target > 0.2:
+                try:
+                    self._player.seek(seek_target, reference="absolute")
+                except Exception:
+                    pass
 
         @self._player.event_callback("playback-restart")
         def _handle_playback_restart(_event: object) -> None:
@@ -144,10 +152,17 @@ class _LibMpvBackend:
             pass
         return "other"
 
-    def play_url(self, url: str, headers: dict[str, str], play_seq: int = 0) -> None:
+    def play_url(
+        self,
+        url: str,
+        headers: dict[str, str],
+        play_seq: int = 0,
+        start_sec: float = 0.0,
+    ) -> None:
         with self._state_lock:
             self._play_seq = play_seq
             self._file_loaded = False
+            self._pending_seek_sec = max(0.0, float(start_sec))
         if headers:
             self._player["http-header-fields"] = [f"{k}: {v}" for k, v in headers.items()]
         else:
@@ -171,6 +186,7 @@ class _LibMpvBackend:
         with self._state_lock:
             self._play_seq = 0
             self._file_loaded = False
+            self._pending_seek_sec = 0.0
         self._player.command("stop")
 
     def get_time_pos(self) -> float:
@@ -240,6 +256,9 @@ class _IpcMpvBackend:
         self._state_lock = threading.Lock()
         self._play_seq: int = 0
         self._file_loaded: bool = False
+        self._pending_seek_sec: float = 0.0
+        self._cmd_sock: socket.socket | None = None
+        self._cmd_buf: bytes = b""
         self._socket_path = Path(f"/tmp/mpv-socket-{os.getpid()}")
         if self._socket_path.exists():
             self._socket_path.unlink(missing_ok=True)
@@ -297,6 +316,10 @@ class _IpcMpvBackend:
                         elif ev_name == "file-loaded":
                             with self._state_lock:
                                 self._file_loaded = True
+                                seek_target = self._pending_seek_sec
+                                self._pending_seek_sec = 0.0
+                            if seek_target > 0.2:
+                                self._command("seek", seek_target, "absolute")
                         elif ev_name == "playback-restart":
                             with self._state_lock:
                                 self._file_loaded = True
@@ -312,6 +335,15 @@ class _IpcMpvBackend:
         except OSError:
             pass
 
+    def _close_cmd_sock_unlocked(self) -> None:
+        if self._cmd_sock is not None:
+            try:
+                self._cmd_sock.close()
+            except OSError:
+                pass
+            self._cmd_sock = None
+        self._cmd_buf = b""
+
     def _command(self, *args: object) -> object:
         with self._lock:
             self._req_id += 1
@@ -319,33 +351,44 @@ class _IpcMpvBackend:
             payload = (
                 json.dumps({"command": list(args), "request_id": req_id}).encode("utf-8") + b"\n"
             )
-            try:
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                    s.settimeout(0.5)
-                    s.connect(str(self._socket_path))
-                    s.sendall(payload)
-                    buf = b""
+            for _attempt in range(2):
+                try:
+                    if self._cmd_sock is None:
+                        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        s.settimeout(0.5)
+                        s.connect(str(self._socket_path))
+                        self._cmd_sock = s
+                        self._cmd_buf = b""
+                    self._cmd_sock.sendall(payload)
                     while True:
-                        chunk = s.recv(4096)
-                        if not chunk:
-                            break
-                        buf += chunk
-                        while b"\n" in buf:
-                            line, buf = buf.split(b"\n", 1)
+                        while b"\n" in self._cmd_buf:
+                            line, self._cmd_buf = self._cmd_buf.split(b"\n", 1)
                             try:
                                 msg = json.loads(line.decode("utf-8", errors="ignore"))
                             except json.JSONDecodeError:
                                 continue
                             if msg.get("request_id") == req_id:
                                 return msg.get("data")
-            except OSError:
-                return None
+                        chunk = self._cmd_sock.recv(4096)
+                        if not chunk:
+                            self._close_cmd_sock_unlocked()
+                            break
+                        self._cmd_buf += chunk
+                except OSError:
+                    self._close_cmd_sock_unlocked()
         return None
 
-    def play_url(self, url: str, headers: dict[str, str], play_seq: int = 0) -> None:
+    def play_url(
+        self,
+        url: str,
+        headers: dict[str, str],
+        play_seq: int = 0,
+        start_sec: float = 0.0,
+    ) -> None:
         with self._state_lock:
             self._play_seq = play_seq
             self._file_loaded = False
+            self._pending_seek_sec = max(0.0, float(start_sec))
         self._command(
             "set_property",
             "http-header-fields",
@@ -367,6 +410,7 @@ class _IpcMpvBackend:
         with self._state_lock:
             self._play_seq = 0
             self._file_loaded = False
+            self._pending_seek_sec = 0.0
         self._command("stop")
 
     def get_time_pos(self) -> float:
@@ -414,6 +458,8 @@ class _IpcMpvBackend:
             self._command("quit")
         except Exception:
             pass
+        with self._lock:
+            self._close_cmd_sock_unlocked()
         if self._proc.poll() is None:
             self._proc.terminate()
             try:
@@ -463,6 +509,7 @@ class AudioPlayer:
         self._active_play_seq: int = 0
         self._last_eof_dispatched_seq: int = -1
         self._loading_stream: bool = False
+        self._pending_resume_sec: float | None = None
         self._clock_pos: float = 0.0
         self._clock_mono: float = time.monotonic()
         self._clock_dur: float = 0.0
@@ -560,6 +607,75 @@ class AudioPlayer:
     def eq_preset_name(self) -> str:
         with self._lock:
             return self._eq_preset_name
+
+    @property
+    def volume(self) -> int:
+        with self._lock:
+            return self._volume
+
+    @property
+    def is_muted(self) -> bool:
+        with self._lock:
+            return self._muted
+
+    @property
+    def has_pending_resume(self) -> bool:
+        with self._lock:
+            return self._pending_resume_sec is not None and self._current_track is not None
+
+    def consume_pending_resume(self) -> float:
+        with self._lock:
+            val = self._pending_resume_sec
+            self._pending_resume_sec = None
+            return max(0.0, float(val)) if val is not None else 0.0
+
+    def set_volume_and_mute(self, volume: int, muted: bool) -> None:
+        clamped = max(0, min(100, int(volume)))
+        with self._lock:
+            self._volume = clamped
+            self._muted = bool(muted)
+        self._backend.set_volume(clamped)
+        self._backend.set_mute(bool(muted))
+
+    def set_shuffle_and_loop(self, shuffle: bool, loop_mode: LoopMode) -> None:
+        with self._lock:
+            self._shuffle = bool(shuffle)
+            self._loop_mode = loop_mode
+
+    def restore_session_queue(
+        self,
+        items: list[QueueItem],
+        current_index: int,
+        unshuffled_context: list[Track],
+        position_sec: float = 0.0,
+    ) -> Track | None:
+        """Restaura cola y posición guardada en pausa lista (sin consultar mpv ni red)."""
+        with self._lock:
+            if not items:
+                return None
+            idx = max(0, min(current_index, len(items) - 1))
+            chosen = items[idx].track
+            pos = max(0.0, float(position_sec))
+            dur = float(chosen.duracion or 0)
+            if dur > 0 and pos >= max(0.0, dur - 2.0):
+                pos = 0.0
+            self._queue_items = list(items)
+            self._unshuffled_context = (
+                list(unshuffled_context)
+                if unshuffled_context
+                else [i.track for i in items if i.source == QueueSource.CONTEXT]
+            )
+            self._current_index = idx
+            self._current_track = chosen
+            self._loading_stream = False
+            self._active_play_seq = 0
+            self._clock_pos = pos
+            self._clock_dur = dur
+            self._clock_playing = False
+            self._clock_mono = time.monotonic()
+            self._pending_resume_sec = pos
+            self._record_history_unlocked(chosen)
+            return chosen
 
     def remaining_in_queue(self) -> int:
         with self._lock:
@@ -858,49 +974,68 @@ class AudioPlayer:
 
     # --- Reproducción inteligente (Offline Local-First + Streaming) ---
 
-    def _invoke_backend_play(self, url: str, headers: dict[str, str], play_seq: int) -> None:
+    def _invoke_backend_play(
+        self,
+        url: str,
+        headers: dict[str, str],
+        play_seq: int,
+        start_sec: float = 0.0,
+    ) -> None:
         try:
-            self._backend.play_url(url, headers, play_seq=play_seq)
+            self._backend.play_url(url, headers, play_seq=play_seq, start_sec=start_sec)
         except TypeError:
-            self._backend.play_url(url, headers)  # type: ignore[call-arg]
+            try:
+                self._backend.play_url(url, headers, play_seq=play_seq)  # type: ignore[call-arg]
+            except TypeError:
+                self._backend.play_url(url, headers)  # type: ignore[call-arg]
 
-    def prepare_track_switch(self, track: Track) -> int:
+    def prepare_track_switch(self, track: Track, start_at_sec: float = 0.0) -> int:
         """Corta de inmediato el audio anterior, resetea el reloj y desarma EOFs rezagados."""
+        pos = max(0.0, float(start_at_sec))
         with self._lock:
             self._play_seq_counter += 1
             seq = self._play_seq_counter
             self._active_play_seq = 0
             self._loading_stream = True
+            self._pending_resume_sec = None
             self._current_track = track
-            self._clock_pos = 0.0
+            self._clock_pos = pos
             self._clock_dur = float(track.duracion or 0)
             self._clock_playing = False
             self._clock_mono = time.monotonic()
         self._backend.stop()
         return seq
 
-    def play_local_if_available(self, track: Track) -> bool:
+    def play_local_if_available(self, track: Track, start_at_sec: float = 0.0) -> bool:
         """Si ruta_local existe en disco, reproduce de inmediato sin consultar YouTube."""
         if not track.ruta_local:
             return False
         local_file = Path(track.ruta_local)
         if not local_file.is_file() or local_file.stat().st_size <= 0:
             return False
+        pos = max(0.0, float(start_at_sec))
         with self._lock:
             self._play_seq_counter += 1
             seq = self._play_seq_counter
             self._active_play_seq = seq
             self._loading_stream = False
+            self._pending_resume_sec = None
             self._current_track = track
             self._record_history_unlocked(track)
-            self._clock_pos = 0.0
+            self._clock_pos = pos
             self._clock_dur = float(track.duracion or 0)
             self._clock_playing = False
             self._clock_mono = time.monotonic()
-        self._invoke_backend_play(str(local_file), {}, seq)
+        self._invoke_backend_play(str(local_file), {}, seq, start_sec=pos)
         return True
 
-    def start_resolved_stream(self, track: Track, resolved: ResolvedStream) -> None:
+    def start_resolved_stream(
+        self,
+        track: Track,
+        resolved: ResolvedStream,
+        start_at_sec: float = 0.0,
+    ) -> None:
+        pos = max(0.0, float(start_at_sec))
         with self._lock:
             if resolved.duration > 0 and track.duracion <= 0:
                 track.duracion = resolved.duration
@@ -908,13 +1043,14 @@ class AudioPlayer:
             seq = self._play_seq_counter
             self._active_play_seq = seq
             self._loading_stream = False
+            self._pending_resume_sec = None
             self._current_track = track
             self._record_history_unlocked(track)
-            self._clock_pos = 0.0
+            self._clock_pos = pos
             self._clock_dur = float(track.duracion or resolved.duration or 0)
             self._clock_playing = False
             self._clock_mono = time.monotonic()
-        self._invoke_backend_play(resolved.stream_url, resolved.http_headers, seq)
+        self._invoke_backend_play(resolved.stream_url, resolved.http_headers, seq, start_sec=pos)
 
     def toggle_pause(self) -> bool:
         paused = not self._backend.get_pause()
@@ -1090,12 +1226,46 @@ class AudioPlayer:
             shuffle = self._shuffle
             loop_mode = self._loop_mode
             loading = self._loading_stream
+            pending_resume = self._pending_resume_sec
+            saved_pos = self._clock_pos
             seq_before = self._active_play_seq
 
-        if loading and track is not None:
+        # Atajo en reposo: 0 llamadas IPC/FFI cuando no hay pista activa
+        if track is None:
+            return PlayerStatus(
+                current_track=None,
+                is_playing=False,
+                is_paused=False,
+                time_pos=0.0,
+                duration=0.0,
+                progress_ratio=0.0,
+                volume=vol,
+                muted=muted,
+                shuffle=shuffle,
+                loop_mode=loop_mode,
+            )
+
+        # Atajo de sesión restaurada en pausa lista: 0 llamadas IPC/FFI hasta pulsar Espacio
+        if pending_resume is not None:
             dur = float(track.duracion or 0)
+            ratio = max(0.0, min(1.0, pending_resume / dur)) if dur > 0 else 0.0
+            return PlayerStatus(
+                current_track=track,
+                is_playing=False,
+                is_paused=True,
+                time_pos=pending_resume,
+                duration=dur,
+                progress_ratio=ratio,
+                volume=vol,
+                muted=muted,
+                shuffle=shuffle,
+                loop_mode=loop_mode,
+            )
+
+        if loading:
+            dur = float(track.duracion or 0)
+            ratio = max(0.0, min(1.0, saved_pos / dur)) if dur > 0 else 0.0
             with self._lock:
-                self._clock_pos = 0.0
                 self._clock_dur = dur
                 self._clock_playing = False
                 self._clock_mono = time.monotonic()
@@ -1103,9 +1273,9 @@ class AudioPlayer:
                 current_track=track,
                 is_playing=False,
                 is_paused=False,
-                time_pos=0.0,
+                time_pos=saved_pos,
                 duration=dur,
-                progress_ratio=0.0,
+                progress_ratio=ratio,
                 volume=vol,
                 muted=muted,
                 shuffle=shuffle,
@@ -1121,20 +1291,20 @@ class AudioPlayer:
                 if (file_loaded and mpv_dur > 0)
                 else float(track.duracion if track else 0)
             )
-            if track is not None and not idle and file_loaded and raw_time is not None:
+            if not idle and file_loaded and raw_time is not None:
                 time_pos = max(0.0, raw_time)
                 actually_playing = not paused and not core_idle
             else:
-                time_pos = 0.0
+                time_pos = saved_pos if not idle else 0.0
                 actually_playing = False
-            ui_playing = track is not None and not idle and not paused
+            ui_playing = not idle and not paused
         else:
             idle = self._backend.is_idle()
             paused = self._backend.get_pause() if not idle else False
             time_pos = self._backend.get_time_pos() if not idle else 0.0
             mpv_dur = self._backend.get_duration() if not idle else 0.0
             duration = mpv_dur if mpv_dur > 0 else float(track.duracion if track else 0)
-            actually_playing = track is not None and not idle and not paused
+            actually_playing = not idle and not paused
             ui_playing = actually_playing
 
         ratio = (time_pos / duration) if duration > 0 else 0.0

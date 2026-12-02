@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import difflib
+import functools
 import re
 import shutil
 import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +18,16 @@ import yt_dlp
 
 from database import Track
 
-OFFLINE_STORAGE_DIR = Path.home() / ".local" / "share" / "termusic" / "offline"
+OFFLINE_STORAGE_DIR = Path.home() / ".local/share/termusic/offline"
+MAX_STREAM_CACHE = 24
+_HAS_FFMPEG: bool | None = None
+
+
+def _has_ffmpeg() -> bool:
+    global _HAS_FFMPEG
+    if _HAS_FFMPEG is None:
+        _HAS_FFMPEG = shutil.which("ffmpeg") is not None
+    return _HAS_FFMPEG
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{2,}$")
@@ -61,6 +72,7 @@ def _strip_accents(text: str) -> str:
     return "".join(ch for ch in normalized if not unicodedata.combining(ch))
 
 
+@functools.lru_cache(maxsize=512)
 def limpiar_titulo(titulo: str) -> str:
     """Normaliza un título eliminando paréntesis, corchetes, acentos y tags de ruido."""
     lowered = _strip_accents(titulo.lower())
@@ -71,6 +83,7 @@ def limpiar_titulo(titulo: str) -> str:
     return cleaned or _MULTI_SPACE_RE.sub(" ", _NON_ALNUM_RE.sub(" ", lowered)).strip()
 
 
+@functools.lru_cache(maxsize=512)
 def _limpiar_canal(canal: str) -> str:
     lowered = _strip_accents(canal.lower())
     no_noise = _CHANNEL_NOISE_RE.sub(" ", lowered)
@@ -78,6 +91,7 @@ def _limpiar_canal(canal: str) -> str:
     return _MULTI_SPACE_RE.sub(" ", alnum).strip()
 
 
+@functools.lru_cache(maxsize=512)
 def _split_artist_song(raw_title: str) -> tuple[str, str] | None:
     """Si el título tiene estructura 'Artista - Canción', retorna ambas partes limpias."""
     no_brackets = _BRACKETS_RE.sub(" ", raw_title)
@@ -89,6 +103,11 @@ def _split_artist_song(raw_title: str) -> tuple[str, str] | None:
             if c_left and c_right:
                 return c_left, c_right
     return None
+
+
+@functools.lru_cache(maxsize=512)
+def _sorted_tokens(clean_text: str) -> str:
+    return " ".join(sorted(clean_text.split()))
 
 
 def calcular_similitud_pistas(a: Track, b: Track) -> float:
@@ -131,9 +150,9 @@ def calcular_similitud_pistas(a: Track, b: Track) -> float:
             return difflib.SequenceMatcher(None, clean_a, p2_b).ratio()
 
     direct_ratio = difflib.SequenceMatcher(None, clean_a, clean_b).ratio()
-    sorted_a = " ".join(sorted(clean_a.split()))
-    sorted_b = " ".join(sorted(clean_b.split()))
-    sorted_ratio = difflib.SequenceMatcher(None, sorted_a, sorted_b).ratio()
+    sorted_ratio = difflib.SequenceMatcher(
+        None, _sorted_tokens(clean_a), _sorted_tokens(clean_b)
+    ).ratio()
     return max(direct_ratio, sorted_ratio)
 
 
@@ -281,7 +300,7 @@ class YouTubeService:
 
     def __init__(self, offline_dir: Path = OFFLINE_STORAGE_DIR) -> None:
         self.offline_dir = Path(offline_dir)
-        self._cache: dict[str, ResolvedStream] = {}
+        self._cache: OrderedDict[str, ResolvedStream] = OrderedDict()
         self._cache_lock = threading.Lock()
         self._inflight_locks: dict[str, threading.Lock] = {}
 
@@ -294,13 +313,19 @@ class YouTubeService:
             return lock
 
     def _prune_expired_cache_unlocked(self) -> None:
-        """Elimina streams caducados y locks inactivos para evitar fugas de memoria."""
+        """Elimina streams caducados, acota tamaño LRU y limpia locks inactivos."""
         expired_ids = [vid for vid, item in self._cache.items() if item.is_expired]
         for vid in expired_ids:
             self._cache.pop(vid, None)
-            lock = self._inflight_locks.get(vid)
-            if lock is not None and not lock.locked():
-                self._inflight_locks.pop(vid, None)
+        while len(self._cache) > MAX_STREAM_CACHE:
+            self._cache.popitem(last=False)
+        stale_locks = [
+            vid
+            for vid, lock in self._inflight_locks.items()
+            if vid not in self._cache and not lock.locked()
+        ]
+        for vid in stale_locks:
+            self._inflight_locks.pop(vid, None)
 
     @staticmethod
     def _entry_to_track(entry: dict) -> Track | None:
@@ -494,7 +519,7 @@ class YouTubeService:
         if already is not None:
             return already
 
-        has_ffmpeg = shutil.which("ffmpeg") is not None
+        has_ffmpeg = _has_ffmpeg()
         ydl_opts: dict[str, object] = {
             "format": "bestaudio/best" if has_ffmpeg else "bestaudio[ext=m4a]/bestaudio/best",
             "outtmpl": str(self.offline_dir / f"{vid}.%(ext)s"),
@@ -535,8 +560,9 @@ class YouTubeService:
             if not force_refresh:
                 with self._cache_lock:
                     cached = self._cache.get(vid)
-                if cached and not cached.is_expired:
-                    return cached
+                    if cached and not cached.is_expired:
+                        self._cache.move_to_end(vid)
+                        return cached
 
             ydl_opts = {
                 "format": "bestaudio/best",
@@ -566,8 +592,9 @@ class YouTubeService:
                 expires_at=_parse_stream_expiry(stream_url),
             )
             with self._cache_lock:
-                self._prune_expired_cache_unlocked()
                 self._cache[vid] = resolved
+                self._cache.move_to_end(vid)
+                self._prune_expired_cache_unlocked()
             return resolved
 
     def preload_stream(self, track: Track) -> ResolvedStream:

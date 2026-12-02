@@ -44,6 +44,8 @@ _BRAILLE_DOTS = (
 )
 _BRAILLE_LUT = np.array(_BRAILLE_DOTS, dtype=np.uint16)
 _CIRCLE_STEPS = 720
+_PACTL_BIN: str | None = shutil.which("pactl")
+_PAREC_BIN: str | None = shutil.which("parec")
 
 
 class ShapeMode(StrEnum):
@@ -86,7 +88,7 @@ class SpectrumSnapshot:
 def _discover_monitor_sources() -> list[str]:
     """Descubre fuentes .monitor activas en PipeWire / PulseAudio."""
     candidates: list[str] = []
-    pactl_bin = shutil.which("pactl")
+    pactl_bin = _PACTL_BIN or shutil.which("pactl")
     if pactl_bin:
         try:
             res = subprocess.run(
@@ -153,7 +155,7 @@ class AudioCaptureEngine:
             self._band_tilt[i] = float(np.clip((center_hz / 110.0) ** 0.36, 0.72, 3.4))
 
         self._running_peak: float = 0.08
-        self._latest = SpectrumSnapshot(
+        self._zero_snapshot = SpectrumSnapshot(
             bands=np.zeros(NUM_BANDS, dtype=np.float32),
             sub_bass=0.0,
             bass=0.0,
@@ -161,6 +163,7 @@ class AudioCaptureEngine:
             highs=0.0,
             rms=0.0,
         )
+        self._latest = self._zero_snapshot
 
     def start(self) -> None:
         with self._lock:
@@ -187,17 +190,10 @@ class AudioCaptureEngine:
 
     def get_snapshot(self) -> SpectrumSnapshot:
         with self._lock:
-            return SpectrumSnapshot(
-                bands=self._latest.bands.copy(),
-                sub_bass=self._latest.sub_bass,
-                bass=self._latest.bass,
-                mids=self._latest.mids,
-                highs=self._latest.highs,
-                rms=self._latest.rms,
-            )
+            return self._latest
 
     def _spawn_parec(self, device: str) -> subprocess.Popen[bytes] | None:
-        parec_bin = shutil.which("parec")
+        parec_bin = _PAREC_BIN or shutil.which("parec")
         if not parec_bin:
             return None
         try:
@@ -227,14 +223,7 @@ class AudioCaptureEngine:
         rms = float(np.sqrt(np.mean(ring * ring)))
         if rms < 1.5e-4:
             self._running_peak = max(0.05, self._running_peak * 0.995)
-            return SpectrumSnapshot(
-                bands=np.zeros(NUM_BANDS, dtype=np.float32),
-                sub_bass=0.0,
-                bass=0.0,
-                mids=0.0,
-                highs=0.0,
-                rms=0.0,
-            )
+            return self._zero_snapshot
 
         spectrum = np.abs(np.fft.rfft(ring * self._window)) / (FFT_WINDOW_SIZE * 0.5)
 
@@ -269,14 +258,7 @@ class AudioCaptureEngine:
         """Fallback suave basado en amplitud cuando parec no está disponible."""
         playing, gain = self._audio_state_fn()
         if not playing or gain <= 0.001:
-            return SpectrumSnapshot(
-                bands=np.zeros(NUM_BANDS, dtype=np.float32),
-                sub_bass=0.0,
-                bass=0.0,
-                mids=0.0,
-                highs=0.0,
-                rms=0.0,
-            )
+            return self._zero_snapshot
 
         idx = np.linspace(0.0, 1.0, NUM_BANDS, dtype=np.float32)
         beat = max(0.0, math.sin(t * 4.4)) ** 3
@@ -414,12 +396,20 @@ class AudioVisualizerWidget(Static):
         self._timer: Timer | None = None
         self._active: bool = False
         self._last_karaoke_key: tuple[object, ...] | None = None
+        self._settled_idle_drawn: bool = False
+        self._bar_src_x = np.linspace(0.0, 1.0, NUM_BANDS)
+        self._buf_shape: tuple[int, int] = (0, 0)
+        self._buf_masks = np.zeros((1, 1), dtype=np.uint16)
+        self._buf_freq = np.zeros((1, 1), dtype=np.float32)
+        self._buf_energy = np.zeros((1, 1), dtype=np.float32)
+        self._buf_angle = np.zeros((1, 1), dtype=np.float32)
 
     def on_mount(self) -> None:
         self._timer = self.set_interval(1.0 / 30.0, self._tick_frame, pause=True)
 
     def on_resize(self) -> None:
         self._last_karaoke_key = None
+        self._settled_idle_drawn = False
         if self._active:
             self._tick_frame()
 
@@ -435,6 +425,7 @@ class AudioVisualizerWidget(Static):
             return
         self._active = active
         self._last_karaoke_key = None
+        self._settled_idle_drawn = False
         self._sync_capture_engine()
         if active:
             if self._timer is not None:
@@ -447,6 +438,7 @@ class AudioVisualizerWidget(Static):
     def set_shape_mode(self, mode: ShapeMode) -> None:
         self.shape_mode = mode
         self._last_karaoke_key = None
+        self._settled_idle_drawn = False
         self._sync_capture_engine()
         if self._active:
             self._tick_frame()
@@ -486,12 +478,14 @@ class AudioVisualizerWidget(Static):
         nxt = (order.index(self.color_mode) + 1) % len(order)
         self.color_mode = order[nxt]
         self._last_karaoke_key = None
+        self._settled_idle_drawn = False
         return self.color_mode
 
     def select_solid_preset(self, preset: SolidColorPreset) -> None:
         self.solid_preset = preset
         self.color_mode = ColorMode.SOLIDO
         self._last_karaoke_key = None
+        self._settled_idle_drawn = False
 
     def _step_physics(self, snap: SpectrumSnapshot) -> None:
         target = snap.bands
@@ -586,6 +580,19 @@ class AudioVisualizerWidget(Static):
         snap = self.engine.get_snapshot()
         self._step_physics(snap)
 
+        is_idle_settled = (
+            self.color_mode != ColorMode.RGB
+            and snap.rms < 1e-5
+            and float(np.max(self._smooth_bands)) < 0.002
+            and float(np.max(self._peak_caps)) < 0.002
+        )
+        if is_idle_settled:
+            if self._settled_idle_drawn:
+                return
+            self._settled_idle_drawn = True
+        else:
+            self._settled_idle_drawn = False
+
         if self.shape_mode == ShapeMode.BARS:
             canvas = self._render_symmetric_bars(w, h, snap, now_t)
         else:
@@ -604,10 +611,9 @@ class AudioVisualizerWidget(Static):
         bar_w = 2 if step == 3 else 1
         half_count = max(2, min(NUM_BANDS, max(2, (width - 2)) // (2 * step)))
 
-        src_x = np.linspace(0.0, 1.0, NUM_BANDS)
         dst_x = np.linspace(0.0, 1.0, half_count)
-        half_vals = np.interp(dst_x, src_x, self._smooth_bands)
-        half_peaks = np.interp(dst_x, src_x, self._peak_caps)
+        half_vals = np.interp(dst_x, self._bar_src_x, self._smooth_bands)
+        half_peaks = np.interp(dst_x, self._bar_src_x, self._peak_caps)
 
         mirrored_vals = np.concatenate([half_vals[::-1], half_vals])
         mirrored_peaks = np.concatenate([half_peaks[::-1], half_peaks])
@@ -681,10 +687,23 @@ class AudioVisualizerWidget(Static):
         base_r = max_r * (0.56 + 0.10 * self._smooth_bass)
         max_disp = max_r * 0.28
 
-        masks = np.zeros((canvas_h, width), dtype=np.uint16)
-        cell_freq = np.zeros((canvas_h, width), dtype=np.float32)
-        cell_energy = np.zeros((canvas_h, width), dtype=np.float32)
-        cell_angle = np.zeros((canvas_h, width), dtype=np.float32)
+        shape = (canvas_h, width)
+        if self._buf_shape != shape:
+            self._buf_shape = shape
+            self._buf_masks = np.zeros(shape, dtype=np.uint16)
+            self._buf_freq = np.zeros(shape, dtype=np.float32)
+            self._buf_energy = np.zeros(shape, dtype=np.float32)
+            self._buf_angle = np.zeros(shape, dtype=np.float32)
+        else:
+            self._buf_masks.fill(0)
+            self._buf_freq.fill(0.0)
+            self._buf_energy.fill(0.0)
+            self._buf_angle.fill(0.0)
+
+        masks = self._buf_masks
+        cell_freq = self._buf_freq
+        cell_energy = self._buf_energy
+        cell_angle = self._buf_angle
 
         thetas = self._thetas
         u_sym = self._u_sym

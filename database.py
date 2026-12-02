@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import sqlite3
 from collections.abc import Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
 
@@ -13,6 +15,11 @@ _XDG_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "
 APP_DATA_DIR = _XDG_DATA_HOME / "freeplay"
 DEFAULT_DB_PATH = APP_DATA_DIR / "musica.db"
 _LEGACY_DB_PATH = Path(__file__).resolve().parent / "musica.db"
+_SESSION_VID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_SONG_LIST_COLS = "id, youtube_id, titulo, canal, duracion, url_permanente, ruta_local, agregado_en"
+_PLAYLIST_SONG_COLS = (
+    "c.id, c.youtube_id, c.titulo, c.canal, c.duracion, c.url_permanente, c.ruta_local, c.agregado_en"
+)
 
 
 @dataclass(slots=True)
@@ -26,6 +33,8 @@ class Track:
     agregado_en: str | None = None
     ruta_local: str | None = None
     letra_lrc: str | None = None
+    _checked_local_path: str | None = field(default=None, init=False, repr=False, compare=False)
+    _checked_local_ok: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def duracion_formateada(self) -> str:
@@ -33,7 +42,15 @@ class Track:
 
     @property
     def tiene_archivo_local(self) -> bool:
-        return bool(self.ruta_local and Path(self.ruta_local).is_file())
+        path = self.ruta_local
+        if not path:
+            self._checked_local_path = None
+            self._checked_local_ok = False
+            return False
+        if self._checked_local_path != path:
+            self._checked_local_path = path
+            self._checked_local_ok = Path(path).is_file()
+        return self._checked_local_ok
 
 
 @dataclass(slots=True)
@@ -305,8 +322,8 @@ class MusicDatabase:
             if query:
                 pattern = f"%{query}%"
                 rows = conn.execute(
-                    """
-                    SELECT * FROM canciones
+                    f"""
+                    SELECT {_SONG_LIST_COLS} FROM canciones
                     WHERE titulo LIKE ? COLLATE NOCASE
                        OR canal LIKE ? COLLATE NOCASE
                     ORDER BY agregado_en DESC, id DESC;
@@ -315,7 +332,7 @@ class MusicDatabase:
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM canciones ORDER BY agregado_en DESC, id DESC;"
+                    f"SELECT {_SONG_LIST_COLS} FROM canciones ORDER BY agregado_en DESC, id DESC;"
                 ).fetchall()
         return [self._row_to_track(r) for r in rows]
 
@@ -470,8 +487,8 @@ class MusicDatabase:
             if query:
                 pattern = f"%{query}%"
                 rows = conn.execute(
-                    """
-                    SELECT c.*
+                    f"""
+                    SELECT {_PLAYLIST_SONG_COLS}
                     FROM playlist_canciones pc
                     JOIN canciones c ON c.id = pc.cancion_id
                     WHERE pc.playlist_id = ?
@@ -482,8 +499,8 @@ class MusicDatabase:
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
-                    SELECT c.*
+                    f"""
+                    SELECT {_PLAYLIST_SONG_COLS}
                     FROM playlist_canciones pc
                     JOIN canciones c ON c.id = pc.cancion_id
                     WHERE pc.playlist_id = ?
@@ -492,3 +509,76 @@ class MusicDatabase:
                     (playlist_id,),
                 ).fetchall()
         return [self._row_to_track(r) for r in rows]
+
+    # --- Caché ligero de sesión (continuar última canción buscada o playlist) ---
+
+    @property
+    def session_cache_path(self) -> Path:
+        return self.db_path.parent / "session_cache.json"
+
+    @staticmethod
+    def track_to_session_dict(track: Track, source: str | None = None) -> dict[str, object]:
+        data: dict[str, object] = {
+            "y": track.youtube_id,
+            "t": track.titulo,
+            "c": track.canal,
+            "d": int(track.duracion or 0),
+        }
+        if track.ruta_local:
+            data["l"] = track.ruta_local
+        if source is not None:
+            data["s"] = source
+        return data
+
+    @staticmethod
+    def track_from_session_dict(data: dict[str, object]) -> tuple[Track | None, str]:
+        if not isinstance(data, dict):
+            return (None, "context")
+        vid = str(data.get("y") or "").strip()
+        if not _SESSION_VID_RE.match(vid):
+            return (None, "context")
+        titulo = str(data.get("t") or "Sin titulo").strip() or "Sin titulo"
+        canal = str(data.get("c") or "Desconocido").strip() or "Desconocido"
+        try:
+            dur = max(0, int(data.get("d") or 0))
+        except (TypeError, ValueError):
+            dur = 0
+        raw_local = data.get("l")
+        ruta_local = str(raw_local) if isinstance(raw_local, str) and raw_local else None
+        source = str(data.get("s") or "context")
+        return (
+            Track(
+                youtube_id=vid,
+                titulo=titulo,
+                canal=canal,
+                duracion=dur,
+                url_permanente=f"https://www.youtube.com/watch?v={vid}",
+                ruta_local=ruta_local,
+            ),
+            source,
+        )
+
+    def save_session_state(self, payload: dict[str, object]) -> None:
+        """Guarda atómicamente el caché de sesión sin URLs temporales ni letras."""
+        path = self.session_cache_path
+        tmp_path = path.parent / f".{path.name}.tmp"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            tmp_path.write_text(encoded, encoding="utf-8")
+            os.replace(tmp_path, path)
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def load_session_state(self) -> dict[str, object] | None:
+        path = self.session_cache_path
+        if not path.is_file():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return raw if isinstance(raw, dict) else None

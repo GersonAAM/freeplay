@@ -9,6 +9,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable
 
@@ -22,6 +23,7 @@ from database import Track
 
 _USER_AGENT = "FreePlay/1.0.0 (https://github.com/GersonAAM/freeplay)"
 LYRICS_CACHE_TAG = "[fp_ver:2]"
+MAX_LYRICS_CACHE = 32
 _LRC_LINE_RE = re.compile(r"^\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\](.*)$")
 _LRC_MULTI_TS_RE = re.compile(r"\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]")
 _LRC_META_TAG_RE = re.compile(r"^\[[a-zA-Z_]{2,14}:[^\]]*\]$")
@@ -452,16 +454,22 @@ class LyricsService:
     """Servicio de obtención y caché de letras sincronizadas (LRCLIB + YouTube json3)."""
 
     def __init__(self) -> None:
-        self._cache: dict[str, LyricsDocument] = {}
+        self._cache: OrderedDict[str, LyricsDocument] = OrderedDict()
         self._lock = threading.Lock()
 
     def get_cached(self, youtube_id: str) -> LyricsDocument | None:
         with self._lock:
-            return self._cache.get(youtube_id)
+            doc = self._cache.get(youtube_id)
+            if doc is not None:
+                self._cache.move_to_end(youtube_id)
+            return doc
 
     def put_cached(self, doc: LyricsDocument) -> None:
         with self._lock:
             self._cache[doc.youtube_id] = doc
+            self._cache.move_to_end(doc.youtube_id)
+            while len(self._cache) > MAX_LYRICS_CACHE:
+                self._cache.popitem(last=False)
 
     def invalidate(self, youtube_id: str) -> None:
         with self._lock:
