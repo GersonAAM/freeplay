@@ -53,6 +53,11 @@ from visualizer import (
 from youtube_service import ResolvedStream, YouTubeService, is_youtube_url
 
 
+# Pide confirmación antes de borrados destructivos (playlist completa o canción de la Biblioteca).
+# Ponlo en False si prefieres el comportamiento anterior (borrado inmediato).
+CONFIRM_DESTRUCTIVE_DELETES = True
+
+
 class SearchMode(StrEnum):
     LOCAL = "local"
     YOUTUBE = "youtube"
@@ -394,6 +399,49 @@ class SaveTrackModal(ModalScreen[tuple[str, int | str] | None]):
             self.dismiss(("new_playlist", name))
 
 
+class ConfirmDeleteModal(ModalScreen[bool]):
+    """Modal de confirmación para borrados destructivos. Devuelve True si se confirma."""
+
+    BINDINGS = [
+        Binding("escape,n", "cancel", "Cancelar"),
+        Binding("y,s", "confirm", "Confirmar"),
+    ]
+
+    def __init__(self, title: str, message: str, detail: str = "") -> None:
+        super().__init__()
+        self._dlg_title = title
+        self._dlg_message = message
+        self._dlg_detail = detail
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal-dialog"):
+            yield Label(Text(self._dlg_title), classes="modal-title")
+            yield Label(Text(self._dlg_message), id="confirm-message")
+            if self._dlg_detail:
+                yield Label(Text(self._dlg_detail), id="confirm-detail")
+            with Horizontal(classes="modal-actions"):
+                yield Button(Text("[Cancelar]"), id="btn-confirm-cancel")
+                yield Button(Text("[Eliminar]"), id="btn-confirm-ok")
+
+    def on_mount(self) -> None:
+        # El foco empieza en "Cancelar": un Enter accidental nunca borra nada.
+        self.query_one("#btn-confirm-cancel", Button).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+    def action_confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#btn-confirm-cancel")
+    def _on_cancel_pressed(self) -> None:
+        self.dismiss(False)
+
+    @on(Button.Pressed, "#btn-confirm-ok")
+    def _on_ok_pressed(self) -> None:
+        self.dismiss(True)
+
+
 def _resolve_css_path() -> str:
     candidates = (
         Path(__file__).resolve().parent / "styles.tcss",
@@ -410,6 +458,65 @@ class YouTubeMusicTUI(App[None]):
     """Reproductor TUI Offline-First con Radio Anti-Clones, EQ 5 Bandas y Visualizador DSP."""
 
     CSS_PATH = _resolve_css_path()
+    # Estilos de los widgets nuevos (colores literales: las variables $ de styles.tcss
+    # no se comparten entre fuentes CSS distintas).
+    CSS = """
+    #btn-delete-playlist {
+        width: 100%;
+        min-width: 0;
+        height: 1;
+        margin: 0;
+        text-align: left;
+        content-align: left middle;
+        background: transparent;
+        color: #f38ba8;
+        border: none;
+        padding: 0 1;
+        text-style: bold;
+    }
+    #btn-delete-playlist:hover, #btn-delete-playlist:focus {
+        background: #f38ba8 24%;
+        color: #cdd6f4;
+    }
+    #btn-delete-track {
+        width: auto;
+        min-width: 0;
+        height: 1;
+        margin: 0 0 0 1;
+        padding: 0 1;
+        border: none;
+        background: #1e1e2e;
+        color: #f38ba8;
+        text-style: bold;
+    }
+    #btn-delete-track:hover, #btn-delete-track:focus {
+        background: #f38ba8 24%;
+        color: #cdd6f4;
+        text-style: bold;
+    }
+    #confirm-message {
+        width: 100%;
+        height: auto;
+        color: #cdd6f4;
+        margin-bottom: 1;
+        text-wrap: wrap;
+    }
+    #confirm-detail {
+        width: 100%;
+        height: auto;
+        color: #a6adc8;
+        text-wrap: wrap;
+    }
+    #btn-confirm-ok {
+        background: #f38ba8;
+        color: #11111b;
+        text-style: bold;
+    }
+    #btn-confirm-ok:hover, #btn-confirm-ok:focus {
+        background: #f38ba8 80%;
+        color: #11111b;
+    }
+    """
     TITLE = "FreePlay"
 
     BINDINGS = [
@@ -437,6 +544,7 @@ class YouTubeMusicTUI(App[None]):
         Binding("greater_than,period", "next_track", "Siguiente", show=False),
         Binding("less_than,comma", "prev_track", "Anterior", show=False),
         Binding("d", "delete_context_item", "Quitar/Borrar", show=False),
+        Binding("delete", "remove_from_playlist", "Quitar de Playlist", show=True),
         Binding("1", "solid_lavanda", "Solido Lavanda", show=False),
         Binding("2", "solid_cian", "Solido Cian", show=False),
         Binding("3", "solid_esmeralda", "Solido Esmeralda", show=False),
@@ -539,6 +647,10 @@ class YouTubeMusicTUI(App[None]):
                         Text("[+] Nueva Playlist"),
                         id="btn-new-playlist",
                     )
+                    yield Button(
+                        Text("[x] Borrar Lista"),
+                        id="btn-delete-playlist",
+                    )
                 yield Label(Text("PLAYLISTS"), classes="sidebar-section-title")
                 yield OptionList(id="playlists-list")
 
@@ -564,9 +676,10 @@ class YouTubeMusicTUI(App[None]):
                 with Horizontal(id="view-header"):
                     yield Label(Text("Biblioteca (Todas) (0)"), id="view-title")
                     yield Label(
-                        Text("[Enter] Play  [q] Encolar  [a] Guardar  [d] Quitar"),
+                        Text("[Enter] Play  [q] Encolar  [a] Guardar"),
                         id="view-hint",
                     )
+                    yield Button(Text("[d] Eliminar"), id="btn-delete-track")
 
                 yield DataTable(id="tracks-table", cursor_type="row", zebra_stripes=True)
 
@@ -1061,6 +1174,7 @@ class YouTubeMusicTUI(App[None]):
             lyrics_widget.focus()
         else:
             self._update_contextual_hint()
+        self._sync_delete_track_button(view)
 
     def _set_visualizer_visibility(self, show_viz: bool) -> None:
         self._set_center_panel_mode(
@@ -1088,9 +1202,9 @@ class YouTubeMusicTUI(App[None]):
     def _update_contextual_hint(self) -> None:
         hint = self.query_one("#view-hint", Label)
         if self.active_view == ViewKind.PLAYLIST:
-            hint.update(Text("[Enter] Play  [o] Offline  [q] Encolar  [d] Quitar"))
+            hint.update(Text("[Enter] Play  [o] Offline  [q] Encolar"))
         elif self.active_view == ViewKind.QUEUE:
-            hint.update(Text("[Enter] Saltar  [s] Aleatorio  [l] Bucle  [d] Quitar"))
+            hint.update(Text("[Enter] Saltar  [s] Aleatorio  [l] Bucle"))
         elif self.active_view == ViewKind.SEARCH_RESULTS:
             hint.update(Text("[Enter] Play + Radio  [q] Encolar  [a] Guardar"))
         elif self.active_view == ViewKind.LYRICS:
@@ -1098,7 +1212,7 @@ class YouTubeMusicTUI(App[None]):
                 Text("[Arriba/Abajo] Verso  [[ / ]] Ajuste +/-0.5s  [r] Re-sincronizar  [z] Solo Letra")
             )
         else:
-            hint.update(Text("[Enter] Play  [q] Encolar  [a] Guardar  [d] Quitar"))
+            hint.update(Text("[Enter] Play  [q] Encolar  [a] Guardar"))
 
     def _load_lyrics_view(self) -> None:
         if self.window_mode != WindowLayoutMode.FULL:
@@ -1175,6 +1289,7 @@ class YouTubeMusicTUI(App[None]):
                 Text(track.duracion_formateada),
                 key=f"{idx - 1}:{track.youtube_id}",
             )
+        self._sync_delete_track_button(self.active_view)
 
     def _load_library_view(self, local_filter: str = "") -> None:
         if self.window_mode != WindowLayoutMode.FULL:
@@ -1298,6 +1413,14 @@ class YouTubeMusicTUI(App[None]):
     @on(Button.Pressed, "#btn-new-playlist")
     def _on_new_playlist_pressed(self) -> None:
         self.action_new_playlist()
+
+    @on(Button.Pressed, "#btn-delete-playlist")
+    def _on_delete_playlist_pressed(self) -> None:
+        self._request_delete_playlist()
+
+    @on(Button.Pressed, "#btn-delete-track")
+    def _on_delete_track_pressed(self) -> None:
+        self._request_delete_track()
 
     @on(OptionList.OptionSelected, "#playlists-list")
     def _on_playlist_selected(self, event: OptionList.OptionSelected) -> None:
@@ -1762,48 +1885,185 @@ class YouTubeMusicTUI(App[None]):
 
         self.push_screen(NewPlaylistModal(), _on_created)
 
-    def action_delete_context_item(self) -> None:
-        playlists_widget = self.query_one("#playlists-list", OptionList)
-        if self.focused is playlists_widget and playlists_widget.highlighted is not None:
-            opt = playlists_widget.get_option_at_index(playlists_widget.highlighted)
-            if opt.id and opt.id.startswith("pl:"):
-                _, raw_id, name = opt.id.split(":", 2)
-                self.db.delete_playlist(int(raw_id))
-                self._refresh_playlists_sidebar()
-                if self.active_playlist_id == int(raw_id):
-                    self._load_library_view()
-                self.notify(f"[-] Playlist '{name}' eliminada.")
+    # =========================================================================
+    # Eliminación de playlists y canciones
+    # =========================================================================
+
+    def _sync_delete_track_button(self, view: ViewKind | None = None) -> None:
+        """Ajusta etiqueta y visibilidad del botón de borrado según la vista activa."""
+        view = view or self.active_view
+        btn = self.query_one("#btn-delete-track", Button)
+        if view == ViewKind.LIBRARY:
+            btn.label = Text("[d] Eliminar")
+        elif view in {ViewKind.PLAYLIST, ViewKind.QUEUE}:
+            btn.label = Text("[d] Quitar")
+        btn.set_class(
+            view not in {ViewKind.LIBRARY, ViewKind.PLAYLIST, ViewKind.QUEUE},
+            "-hidden",
+        )
+
+    def _is_modal_open(self) -> bool:
+        # Los atajos globales siguen activos bajo un modal; evitamos apilar confirmaciones.
+        return isinstance(self.screen, ModalScreen)
+
+    def _focus_tracks_table(self) -> None:
+        if self.active_view not in {ViewKind.VISUALIZER, ViewKind.LYRICS}:
+            self.query_one("#tracks-table", DataTable).focus()
+
+    def _restore_table_cursor(self, row: int) -> None:
+        """Mantiene el cursor cerca de donde estaba tras recargar la tabla."""
+        table = self.query_one("#tracks-table", DataTable)
+        if table.row_count > 0:
+            table.move_cursor(row=max(0, min(row, table.row_count - 1)), animate=False)
+
+    def _confirm_then(
+        self,
+        title: str,
+        message: str,
+        detail: str,
+        on_confirm: Callable[[], None],
+    ) -> None:
+        if not CONFIRM_DESTRUCTIVE_DELETES:
+            on_confirm()
             return
 
+        def _on_answer(confirmed: bool | None) -> None:
+            if confirmed:
+                on_confirm()
+
+        self.push_screen(ConfirmDeleteModal(title, message, detail), _on_answer)
+
+    # --- Playlists ---------------------------------------------------------
+
+    def _request_delete_playlist(self) -> None:
+        """Borra la playlist abierta / resaltada en la barra lateral (con confirmación)."""
+        if self._is_modal_open():
+            return
+        target = self._resolve_target_playlist_for_offline()
+        if target is None:
+            self.notify(
+                "Selecciona una playlist en la barra lateral para borrarla.",
+                severity="warning",
+            )
+            return
+        pl_id, name = target
+        if pl_id in self._downloading_playlists:
+            self.notify(
+                f"[..] '{name}' se esta descargando. Espera a que termine para borrarla.",
+                severity="warning",
+            )
+            return
+        self._confirm_then(
+            "[x] Borrar Playlist",
+            f"Eliminar la playlist '{name}'?",
+            "Las canciones seguiran en tu Biblioteca.",
+            lambda: self._delete_playlist(pl_id, name),
+        )
+
+    def _delete_playlist(self, pl_id: int, name: str) -> None:
+        self.db.delete_playlist(pl_id)
+        if self._origin_playlist_id == pl_id:
+            self._playback_origin = "library"
+            self._origin_playlist_id = None
+            self._origin_playlist_name = ""
+        if self.active_playlist_id == pl_id:
+            self.active_playlist_id = None
+            self.active_playlist_name = ""
+            if self.active_view == ViewKind.PLAYLIST:
+                self._load_library_view()
+            elif self._previous_non_viz_view == ViewKind.PLAYLIST:
+                self._previous_non_viz_view = ViewKind.LIBRARY
+        self._refresh_playlists_sidebar()
+        self.notify(f"[-] Playlist '{name}' eliminada.")
+
+    # --- Canciones ---------------------------------------------------------
+
+    def _request_delete_track(self) -> None:
+        """Quita/elimina la canción seleccionada según la vista (cola, playlist o biblioteca)."""
+        if self._is_modal_open():
+            return
         sel = self._get_selected_track()
         if sel is None:
+            self.notify("Selecciona una cancion de la lista.", severity="warning")
             return
-        idx, track = sel
+        row, track = sel
+
         if self.active_view == ViewKind.QUEUE:
-            was_current, next_track = self.player.remove_from_queue(idx)
-            self._refresh_queue_badge()
-            self._load_queue_view()
-            self.notify(f"[-] Quitada de la cola: {track.titulo}")
-            if was_current:
-                if next_track is not None:
-                    self._start_playback(next_track)
-                    self._maybe_replenish_radio()
-                else:
-                    self._reset_now_playing_ui()
+            self._remove_from_queue(row, track)
         elif (
             self.active_view == ViewKind.PLAYLIST
             and self.active_playlist_id is not None
             and track.id is not None
         ):
-            self.db.remove_song_from_playlist(self.active_playlist_id, track.id)
-            self._refresh_playlists_sidebar()
-            self._load_playlist_view(self.active_playlist_id, self.active_playlist_name)
-            self.notify(f"[-] Quitada de '{self.active_playlist_name}': {track.titulo}")
+            self._remove_from_active_playlist(row, track)
         elif self.active_view == ViewKind.LIBRARY and track.id is not None:
-            self.db.delete_song(track.id)
-            self._refresh_playlists_sidebar()
-            self._load_library_view()
-            self.notify(f"[-] Eliminada de Biblioteca: {track.titulo}")
+            self._confirm_then(
+                "[x] Eliminar Cancion",
+                f"Eliminar '{track.titulo}' de la Biblioteca?",
+                "Tambien se quitara de todas las playlists que la contengan.",
+                lambda: self._delete_song_from_library(row, track),
+            )
+        else:
+            self.notify(
+                "Esta vista no permite eliminar canciones (usa [a] para guardarlas).",
+                severity="warning",
+            )
+
+    def _remove_from_queue(self, row: int, track: Track) -> None:
+        was_current, next_track = self.player.remove_from_queue(row)
+        self._refresh_queue_badge()
+        self._load_queue_view()
+        self.notify(f"[-] Quitada de la cola: {track.titulo}")
+        if was_current:
+            if next_track is not None:
+                self._start_playback(next_track)
+                self._maybe_replenish_radio()
+            else:
+                self._reset_now_playing_ui()
+        self._restore_table_cursor(row)
+        self._focus_tracks_table()
+
+    def _remove_from_active_playlist(self, row: int, track: Track) -> None:
+        if self.active_playlist_id is None or track.id is None:
+            return
+        self.db.remove_song_from_playlist(self.active_playlist_id, track.id)
+        self._refresh_playlists_sidebar()
+        self._load_playlist_view(self.active_playlist_id, self.active_playlist_name)
+        self.notify(f"[-] Quitada de '{self.active_playlist_name}': {track.titulo}")
+        self._restore_table_cursor(row)
+        self._focus_tracks_table()
+
+    def _delete_song_from_library(self, row: int, track: Track) -> None:
+        if track.id is None:
+            return
+        self.db.delete_song(track.id)
+        self._refresh_playlists_sidebar()
+        self._load_library_view()
+        self.notify(f"[-] Eliminada de Biblioteca: {track.titulo}")
+        self._restore_table_cursor(row)
+        self._focus_tracks_table()
+
+    # --- Atajos de teclado -------------------------------------------------
+
+    def action_remove_from_playlist(self) -> None:
+        """[Supr] Quita la canción seleccionada de la playlist activa."""
+        if self._is_modal_open():
+            return
+        if self.active_view != ViewKind.PLAYLIST or self.active_playlist_id is None:
+            self.notify("Abre una playlist para quitar canciones.")
+            return
+        sel = self._get_selected_track()
+        if sel is None or sel[1].id is None:
+            return
+        self._remove_from_active_playlist(*sel)
+
+    def action_delete_context_item(self) -> None:
+        """[d] Con la lista de playlists enfocada borra la playlist; si no, la canción."""
+        playlists_widget = self.query_one("#playlists-list", OptionList)
+        if self.focused is playlists_widget and playlists_widget.highlighted is not None:
+            self._request_delete_playlist()
+        else:
+            self._request_delete_track()
 
     def action_next_track(self) -> None:
         nxt = self.player.step_next(manual=True)
